@@ -240,7 +240,6 @@ struct ToplevelData {
     toplevel: XdgToplevel,
     xdg: XdgSurfaceData,
     fullscreen: bool,
-    maximized: bool,
     decoration: DecorationsData,
 }
 
@@ -472,6 +471,7 @@ pub struct InnerServerState<S: X11Selection> {
     dh: DisplayHandle,
     windows: HashMap<x::Window, Entity>,
     pids: HashSet<u32>,
+    maximized_state: HashMap<x::Window, bool>,
 
     world: MyWorld,
     queue: EventQueue<MyWorld>,
@@ -575,6 +575,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
         let inner = InnerServerState {
             windows: HashMap::new(),
             pids: HashSet::new(),
+            maximized_state: HashMap::new(),
             client,
             queue,
             qh,
@@ -810,6 +811,67 @@ impl<C: XConnection> ServerState<C> {
                 }
             }
         }
+    }
+
+    pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
+        let Some(id) = self.inner.windows.get(&window).copied() else {
+            warn!("Tried to set unknown window {window:?} maximized");
+            return;
+        };
+        let Ok(data) = self.inner.world.entity(id) else {
+            warn!("Tried to set unknown window {window:?} maximized");
+            return;
+        };
+        let Some(role) = data.get::<&SurfaceRole>() else {
+            warn!("Tried to set window without role maximized: {window:?}");
+            return;
+        };
+        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
+            warn!("Tried to set an unmapped toplevel or non toplevel maximized: {window:?}");
+            return;
+        };
+        use crate::xstate::SetState;
+        let current = self.inner.maximized_state.get(&window).copied().unwrap_or(false);
+        let maximized = match state {
+            SetState::Add => true,
+            SetState::Remove => false,
+            SetState::Toggle => !current,
+        };
+        if current == maximized {
+            return;
+        }
+        self.inner.maximized_state.insert(window, maximized);
+        if maximized {
+            toplevel.toplevel.set_maximized();
+        } else {
+            toplevel.toplevel.unset_maximized();
+        }
+        self.connection.set_maximized(window, maximized);
+    }
+
+    pub fn set_minimized(&mut self, window: x::Window, minimized: bool) {
+        let Some(id) = self.inner.windows.get(&window).copied() else {
+            warn!("Tried to set unknown window {window:?} minimized");
+            return;
+        };
+        let Ok(data) = self.inner.world.entity(id) else {
+            warn!("Tried to set unknown window {window:?} minimized");
+            return;
+        };
+        let Some(role) = data.get::<&SurfaceRole>() else {
+            warn!("Tried to set window without role minimized: {window:?}");
+            return;
+        };
+        if let SurfaceRole::Toplevel(Some(toplevel)) = &*role {
+            if minimized {
+                toplevel.toplevel.set_minimized();
+            }
+        } else {
+            warn!(
+                "Tried to set an unmapped toplevel or non toplevel minimized: {window:?}"
+            );
+        }
+        self.connection.set_minimized(window, minimized);
     }
 
     fn close_x_window(&mut self, window: x::Window) {
@@ -1235,70 +1297,6 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
     }
 
-    pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
-        let Some(data) = self
-            .windows
-            .get(&window)
-            .copied()
-            .and_then(|id| self.world.entity(id).ok())
-        else {
-            warn!("Tried to set unknown window {window:?} maximized");
-            return;
-        };
-        let Some(role) = data.get::<&SurfaceRole>() else {
-            warn!("Tried to set window without role maximized: {window:?}");
-            return;
-        };
-        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
-            warn!("Tried to set an unmapped toplevel or non toplevel maximized: {window:?}");
-            return;
-        };
-
-        use crate::xstate::SetState;
-        let maximized = match state {
-            SetState::Add => true,
-            SetState::Remove => false,
-            SetState::Toggle => !toplevel.maximized,
-        };
-        if toplevel.maximized == maximized {
-            return;
-        }
-        toplevel.maximized = maximized;
-        if maximized {
-            toplevel.toplevel.set_maximized(None);
-        } else {
-            toplevel.toplevel.unset_maximized();
-        }
-        self.connection.set_maximized(window, maximized);
-    }
-
-    pub fn set_minimized(&mut self, window: x::Window, minimized: bool) {
-        let Some(data) = self
-            .windows
-            .get(&window)
-            .copied()
-            .and_then(|id| self.world.entity(id).ok())
-        else {
-            warn!("Tried to set unknown window {window:?} minimized");
-            return;
-        };
-        let Some(role) = data.get::<&SurfaceRole>() else {
-            warn!("Tried to set window without role minimized: {window:?}");
-            return;
-        };
-        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
-            warn!("Tried to set an unmapped toplevel or non toplevel minimized: {window:?}");
-            return;
-        };
-
-        if minimized {
-            toplevel.toplevel.set_minimized();
-        } else {
-            toplevel.toplevel.unset_minimized();
-        }
-        self.connection.set_minimized(window, minimized);
-    }
-
     pub fn set_transient_for(&mut self, window: x::Window, parent: x::Window) {
         let Some(mut win) = self
             .windows
@@ -1660,7 +1658,6 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             },
             toplevel,
             fullscreen: false,
-            maximized: false,
             decoration: DecorationsData {
                 wl: wl_decoration,
                 satellite: sat_decoration,

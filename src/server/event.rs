@@ -399,6 +399,21 @@ impl SurfaceEvents {
                             decorations.handle_fullscreen(toplevel.fullscreen);
                         }
                     }
+
+                    let window = *data.get::<&x::Window>().unwrap();
+                    let is_maximized =
+                        states.contains(&(u32::from(xdg_toplevel::State::Maximized) as u8));
+                    let was_maximized =
+                        state.inner.maximized_state.get(&window).copied().unwrap_or(false);
+                    if is_maximized != was_maximized {
+                        state.inner.maximized_state.insert(window, is_maximized);
+                        if is_maximized {
+                            toplevel.toplevel.set_maximized();
+                        } else {
+                            toplevel.toplevel.unset_maximized();
+                        }
+                        state.connection.set_maximized(window, is_maximized);
+                    }
                 };
 
                 role.xdg_mut().unwrap().pending = Some(PendingSurfaceState {
