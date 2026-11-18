@@ -1358,6 +1358,21 @@ impl RealConnection {
     fn root_window(&self) -> x::Window {
         self.connection.get_setup().roots().next().unwrap().root()
     }
+
+    fn get_net_wm_state_atoms(&self, window: x::Window) -> Vec<x::Atom> {
+        let cookie = self.connection.send_request(&x::GetProperty {
+            delete: false,
+            window,
+            property: self.atoms.net_wm_state,
+            r#type: x::ATOM_ATOM,
+            long_offset: 0,
+            long_length: 16,
+        });
+        match self.connection.wait_for_reply(cookie) {
+            Ok(reply) if reply.r#type() == x::ATOM_ATOM => reply.value::<x::Atom>().to_vec(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl XConnection for RealConnection {
@@ -1401,15 +1416,6 @@ impl XConnection for RealConnection {
             })
         {
             warn!("Failed to set fullscreen state on {window:?} ({e})");
-        }
-    }
-
-    fn get_net_wm_state_atoms(&self, window: x::Window) -> Vec<x::Atom> {
-        let cookie = self
-            .get_property_cookie(window, self.atoms.net_wm_state, x::ATOM_ATOM, 16);
-        match self.connection.wait_for_reply(cookie) {
-            Ok(reply) if reply.r#type() == x::ATOM_ATOM => reply.value::<x::Atom>().to_vec(),
-            _ => Vec::new(),
         }
     }
 
