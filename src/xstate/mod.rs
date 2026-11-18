@@ -559,8 +559,27 @@ impl XState {
                         x if x == self.atoms.wm_fullscreen => {
                             server_state.set_fullscreen(e.window(), action);
                         }
+                        x if x == self.atoms.net_wm_state_maximized_vert
+                            || x == self.atoms.net_wm_state_maximized_horz =>
+                        {
+                            server_state.set_maximized(e.window(), action);
+                        }
                         _ => {}
                     }
+                }
+            }
+            x if x == self.atoms.wm_change_state => {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    unreachable!();
+                };
+                let Ok(state) = WmState::try_from(data[0]) else {
+                    warn!("unknown state for WM_CHANGE_STATE: {}", data[0]);
+                    return;
+                };
+                match state {
+                    WmState::Iconic => server_state.set_minimized(e.window(), true),
+                    WmState::Normal => server_state.set_minimized(e.window(), false),
+                    WmState::Withdrawn => {}
                 }
             }
             x if x == self.atoms.active_win => {
@@ -1382,6 +1401,63 @@ impl XConnection for RealConnection {
             })
         {
             warn!("Failed to set fullscreen state on {window:?} ({e})");
+        }
+    }
+
+    fn get_net_wm_state_atoms(&self, window: x::Window) -> Vec<x::Atom> {
+        let cookie = self
+            .get_property_cookie(window, self.atoms.net_wm_state, x::ATOM_ATOM, 16);
+        match self.connection.wait_for_reply(cookie) {
+            Ok(reply) if reply.r#type() == x::ATOM_ATOM => reply.value::<x::Atom>().to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn set_maximized(&mut self, window: x::Window, maximized: bool) {
+        let mut current = self.get_net_wm_state_atoms(window);
+        let vert = self.atoms.net_wm_state_maximized_vert;
+        let horz = self.atoms.net_wm_state_maximized_horz;
+        if maximized {
+            if !current.contains(&vert) {
+                current.push(vert);
+            }
+            if !current.contains(&horz) {
+                current.push(horz);
+            }
+        } else {
+            current.retain(|&a| a != vert && a != horz);
+        }
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
+                mode: x::PropMode::Replace,
+                window,
+                property: self.atoms.net_wm_state,
+                r#type: x::ATOM_ATOM,
+                data: &current,
+            })
+        {
+            warn!("Failed to set maximized state on {window:?} ({e})");
+        }
+    }
+
+    fn set_minimized(&mut self, window: x::Window, minimized: bool) {
+        let data = if minimized {
+            &[WmState::Iconic as u32, x::Window::none().resource_id()]
+        } else {
+            &[WmState::Normal as u32, x::Window::none().resource_id()]
+        };
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&x::ChangeProperty {
+                mode: x::PropMode::Replace,
+                window,
+                property: self.atoms.wm_state,
+                r#type: self.atoms.wm_state,
+                data,
+            })
+        {
+            warn!("Failed to set minimized state on {window:?} ({e})");
         }
     }
 
