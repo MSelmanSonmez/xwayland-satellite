@@ -831,7 +831,12 @@ impl<C: XConnection> ServerState<C> {
             return;
         };
         use crate::xstate::SetState;
-        let current = self.inner.maximized_state.get(&window).copied().unwrap_or(false);
+        let current = self
+            .inner
+            .maximized_state
+            .get(&window)
+            .copied()
+            .unwrap_or(false);
         let maximized = match state {
             SetState::Add => true,
             SetState::Remove => false,
@@ -867,9 +872,7 @@ impl<C: XConnection> ServerState<C> {
                 toplevel.toplevel.set_minimized();
             }
         } else {
-            warn!(
-                "Tried to set an unmapped toplevel or non toplevel minimized: {window:?}"
-            );
+            warn!("Tried to set an unmapped toplevel or non toplevel minimized: {window:?}");
         }
         self.connection.set_minimized(window, minimized);
     }

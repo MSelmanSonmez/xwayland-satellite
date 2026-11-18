@@ -295,7 +295,6 @@ impl XState {
                 self.atoms.wm_fullscreen,
                 self.atoms.net_wm_state_maximized_vert,
                 self.atoms.net_wm_state_maximized_horz,
-                self.atoms.net_wm_state_hidden,
                 self.atoms.moveresize,
             ],
         );
@@ -554,6 +553,9 @@ impl XState {
 
                 trace!("_NET_WM_STATE ({action:?}) props: {prop1:?} {prop2:?}");
 
+                // EWMH uses two atoms for one xdg-shell state. A request naming both
+                // axes must be applied only once: a Toggle applied twice cancels itself.
+                let mut maximize = false;
                 for prop in [prop1, prop2] {
                     match prop {
                         x if x == self.atoms.wm_fullscreen => {
@@ -562,10 +564,13 @@ impl XState {
                         x if x == self.atoms.net_wm_state_maximized_vert
                             || x == self.atoms.net_wm_state_maximized_horz =>
                         {
-                            server_state.set_maximized(e.window(), action);
+                            maximize = true;
                         }
                         _ => {}
                     }
+                }
+                if maximize {
+                    server_state.set_maximized(e.window(), action);
                 }
             }
             x if x == self.atoms.wm_change_state => {
@@ -577,6 +582,10 @@ impl XState {
                     return;
                 };
                 match state {
+                    // Forward the iconify request to the compositor. WM_STATE is
+                    // deliberately re-asserted as Normal by set_minimized: xdg-shell has
+                    // no inverse of set_minimized and never reports a restore, so an
+                    // Iconic claim would stay stale forever (cf. upstream PR #546).
                     WmState::Iconic => server_state.set_minimized(e.window(), true),
                     WmState::Normal => server_state.set_minimized(e.window(), false),
                     WmState::Withdrawn => {}
@@ -929,7 +938,6 @@ xcb::atoms_struct! {
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
         net_wm_state_maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
         net_wm_state_maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
-        net_wm_state_hidden => b"_NET_WM_STATE_HIDDEN" only_if_exists = false,
         wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
@@ -1447,22 +1455,20 @@ impl XConnection for RealConnection {
         }
     }
 
-    fn set_minimized(&mut self, window: x::Window, minimized: bool) {
-        let data = if minimized {
-            &[WmState::Iconic as u32, x::Window::none().resource_id()]
-        } else {
-            &[WmState::Normal as u32, x::Window::none().resource_id()]
-        };
-        if let Err(e) = self
-            .connection
-            .send_and_check_request(&x::ChangeProperty {
-                mode: x::PropMode::Replace,
-                window,
-                property: self.atoms.wm_state,
-                r#type: self.atoms.wm_state,
-                data,
-            })
-        {
+    fn set_minimized(&mut self, window: x::Window, _minimized: bool) {
+        // Always answer with NormalState. xdg-shell's set_minimized is one-way and
+        // there is no restore notification, so IconicState could never be taken back
+        // and would leave clients (Wine, Steam) stuck in a stale minimized state.
+        // Writing the property still acknowledges the request, which those clients
+        // wait for before sending further state changes (upstream PR #546).
+        let data = [WmState::Normal as u32, x::Window::none().resource_id()];
+        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Replace,
+            window,
+            property: self.atoms.wm_state,
+            r#type: self.atoms.wm_state,
+            data: &data,
+        }) {
             warn!("Failed to set minimized state on {window:?} ({e})");
         }
     }
