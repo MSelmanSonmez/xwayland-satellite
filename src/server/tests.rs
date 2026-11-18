@@ -162,6 +162,7 @@ struct FakeXConnection {
     focused_window: Option<Window>,
     send_take_focus_window: Option<Window>,
     windows: HashMap<Window, WindowData>,
+    maximized: HashMap<Window, bool>,
     set_window_dims_counter: usize,
 }
 
@@ -212,6 +213,16 @@ impl super::XConnection for FakeXConnection {
     #[track_caller]
     fn set_fullscreen(&mut self, window: xcb::x::Window, fullscreen: bool) {
         self.window_mut(window).fullscreen = fullscreen;
+    }
+
+    #[track_caller]
+    fn set_maximized(&mut self, window: xcb::x::Window, maximized: bool) {
+        self.maximized.insert(window, maximized);
+    }
+
+    #[track_caller]
+    fn set_minimized(&mut self, _: xcb::x::Window, _: bool) {
+        log::debug!("FakeXConnection::set_minimized is a no-op in unit tests");
     }
 
     #[track_caller]
@@ -1332,6 +1343,70 @@ fn fullscreen() {
             .states
             .contains(&xdg_toplevel::State::Fullscreen)
     );
+}
+
+#[test]
+fn maximized() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    let mut check = |state, expected| {
+        f.satellite.set_maximized(win, state);
+        f.run();
+        f.run();
+
+        let data = f.testwl.get_surface_data(id).unwrap();
+        assert_eq!(
+            data.toplevel()
+                .states
+                .contains(&xdg_toplevel::State::Maximized),
+            expected
+        );
+        // The client keeps drawing its own titlebar buttons from _NET_WM_STATE,
+        // so the state must make it back to the X11 window as well.
+        assert_eq!(f.connection().maximized.get(&win).copied(), Some(expected));
+    };
+
+    check(SetState::Add, true);
+    check(SetState::Remove, false);
+    check(SetState::Toggle, true);
+    check(SetState::Toggle, false);
+}
+
+#[test]
+fn maximized_from_compositor() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    assert_eq!(f.connection().maximized.get(&win).copied(), None);
+
+    // Compositor-driven maximize (e.g. a titlebar double click) has to be
+    // mirrored onto _NET_WM_STATE, or Steam keeps drawing the wrong icon.
+    f.testwl
+        .configure_toplevel(id, 100, 100, vec![xdg_toplevel::State::Maximized]);
+    f.run();
+    f.run();
+    assert_eq!(f.connection().maximized.get(&win).copied(), Some(true));
+
+    f.testwl.configure_toplevel(id, 100, 100, vec![]);
+    f.run();
+    f.run();
+    assert_eq!(f.connection().maximized.get(&win).copied(), Some(false));
+}
+
+#[test]
+fn minimized() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    assert!(!f.testwl.get_surface_data(id).unwrap().minimized);
+    f.satellite.set_minimized(win, true);
+    f.run();
+    f.run();
+    assert!(f.testwl.get_surface_data(id).unwrap().minimized);
 }
 
 #[test]

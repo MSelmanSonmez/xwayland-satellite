@@ -18,7 +18,7 @@ use wayland_server::Resource;
 use wayland_server::protocol::{wl_output, wl_pointer};
 use xcb::{Xid, x};
 use xwayland_satellite as xwls;
-use xwayland_satellite::xstate::{MoveResizeDirection, WmSizeHintsFlags, WmState};
+use xwayland_satellite::xstate::{MoveResizeDirection, SetState, WmSizeHintsFlags, WmState};
 use xwls::timespec_from_millis;
 
 #[derive(Default)]
@@ -358,6 +358,9 @@ xcb::atoms_struct! {
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
+        net_wm_state_maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT",
+        net_wm_state_maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ",
+        wm_change_state => b"WM_CHANGE_STATE",
         transient_for => b"WM_TRANSIENT_FOR",
         clipboard => b"CLIPBOARD",
         primary => b"PRIMARY",
@@ -609,6 +612,33 @@ impl Connection {
             value_list: &[x::Cw::EventMask(x::EventMask::PROPERTY_CHANGE)],
         })
         .unwrap();
+    }
+
+    /// Wait for the satellite to actually write WM_STATE, then check its value.
+    /// A WM_CHANGE_STATE round trip can produce no Wayland traffic at all, so the
+    /// Wayland-side `wait_and_dispatch` barrier is not usable for these requests.
+    #[track_caller]
+    fn await_wm_state(&mut self, window: x::Window, expected: WmState) {
+        for _ in 0..8 {
+            let _ = self.await_property_notify();
+            let state = self
+                .get_reply(&x::GetProperty {
+                    delete: false,
+                    window,
+                    property: self.atoms.wm_state,
+                    r#type: self.atoms.wm_state,
+                    long_offset: 0,
+                    long_length: 1,
+                })
+                .value::<u32>()
+                .first()
+                .copied()
+                .and_then(|v| WmState::try_from(v).ok());
+            if state == Some(expected) {
+                return;
+            }
+        }
+        panic!("WM_STATE never became {expected:?}");
     }
 
     #[track_caller]
@@ -1000,6 +1030,97 @@ fn input_focus() {
     check_focus(x::WINDOW_NONE);
 
     f.wm_delete_window(&mut connection, win1, surface1);
+}
+
+#[test]
+fn x11_maximize() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let net_wm_state = connection.atoms.net_wm_state;
+    let maximized_vert = connection.atoms.net_wm_state_maximized_vert;
+    let maximized_horz = connection.atoms.net_wm_state_maximized_horz;
+
+    let win = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, win);
+
+    let check = |f: &mut Fixture, connection: &Connection, action: SetState, expected: bool| {
+        connection.send_client_message(&x::ClientMessageEvent::new(
+            win,
+            net_wm_state,
+            x::ClientMessageData::Data32([
+                action as u32,
+                maximized_vert.resource_id(),
+                maximized_horz.resource_id(),
+                0,
+                0,
+            ]),
+        ));
+        f.wait_and_dispatch();
+
+        let compositor_maximized = f
+            .testwl
+            .get_surface_data(surface)
+            .unwrap()
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized);
+        assert_eq!(compositor_maximized, expected);
+
+        // The compositor's answer must make it back onto _NET_WM_STATE, or the
+        // client keeps drawing its own titlebar buttons as unmaximized.
+        let reply = connection.get_reply(&x::GetProperty {
+            delete: false,
+            window: win,
+            property: net_wm_state,
+            r#type: x::ATOM_ATOM,
+            long_offset: 0,
+            long_length: 8,
+        });
+        let states = reply.value::<x::Atom>();
+        assert_eq!(states.contains(&maximized_vert), expected);
+        assert_eq!(states.contains(&maximized_horz), expected);
+    };
+
+    check(&mut f, &connection, SetState::Add, true);
+    check(&mut f, &connection, SetState::Remove, false);
+    // EWMH names both axes in one message; Toggle must be applied only once.
+    check(&mut f, &connection, SetState::Toggle, true);
+    check(&mut f, &connection, SetState::Toggle, false);
+}
+
+#[test]
+fn x11_minimize() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let wm_change_state = connection.atoms.wm_change_state;
+
+    let win = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, win);
+    connection.get_property_change_events(win);
+
+    assert!(!f.testwl.get_surface_data(surface).unwrap().minimized);
+
+    // This is what XIconifyWindow sends.
+    connection.send_client_message(&x::ClientMessageEvent::new(
+        win,
+        wm_change_state,
+        x::ClientMessageData::Data32([WmState::Iconic as u32, 0, 0, 0, 0]),
+    ));
+    f.wait_and_dispatch();
+    assert!(f.testwl.get_surface_data(surface).unwrap().minimized);
+    // xdg-shell cannot report a later restore, so WM_STATE stays Normal rather
+    // than claiming Iconic forever (upstream PR #546). The property write itself
+    // is what unblocks Wine/Steam.
+    connection.await_wm_state(win, WmState::Normal);
+
+    connection.send_client_message(&x::ClientMessageEvent::new(
+        win,
+        wm_change_state,
+        x::ClientMessageData::Data32([WmState::Normal as u32, 0, 0, 0, 0]),
+    ));
+    connection.await_wm_state(win, WmState::Normal);
 }
 
 #[test]
