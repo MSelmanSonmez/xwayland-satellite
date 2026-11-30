@@ -10,5 +10,6 @@ workspace = true
 wayland-protocols = { workspace = true, features = ["server", "staging", "unstable"] }
 wayland-server.workspace = true
 wl_drm = { path = "../wl_drm" }
+sumia_x11 = { path = "../sumia_x11" }
 rustix = { workspace = true, features = ["pipe"] }
 rustversion = "1.0.22"

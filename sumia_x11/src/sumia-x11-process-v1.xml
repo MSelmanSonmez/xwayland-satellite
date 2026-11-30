@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="sumia_x11_process_v1">
+  <copyright>
+    SPDX-License-Identifier: MIT
+  </copyright>
+
+  <description summary="which process owns an X11 window">
+    Private protocol between SumiaWM and the xwayland-satellite it started.
+    Every X11 window reaches the compositor through the satellite's one
+    Wayland connection, so the compositor cannot tell their processes apart.
+    The satellite hands over a pidfd of the X client that created a window.
+    The global is only advertised to the compositor's own satellite.
+
+    The same file lives in both repositories (SumiaWM and the
+    xwayland-satellite fork); keep them identical.
+  </description>
+
+  <interface name="sumia_x11_process_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+
+    <request name="set_process">
+      <description summary="name the process behind a surface">
+        The pidfd refers to the process the X server reports for the window's
+        client (X-Resource LOCAL_CLIENT_PID), never to a pid the client
+        claims about itself. A later request for the same surface replaces
+        the earlier one.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="pidfd" type="fd"/>
+    </request>
+  </interface>
+</protocol>

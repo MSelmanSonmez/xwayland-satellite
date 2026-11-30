@@ -101,6 +101,38 @@ impl WmNormalHints {
     }
 }
 
+mod window_process {
+    use crate::xstate::{is_this_machine, may_name_process};
+
+    #[test]
+    fn a_client_on_another_machine_names_no_process() {
+        for (machine, here) in [
+            (&b""[..], true),
+            (b"laptop", true),
+            (b"LAPTOP\0", true),
+            (b"server", false),
+            (b"laptop.example", false),
+        ] {
+            assert_eq!(is_this_machine(machine, b"laptop"), here, "{machine:?}");
+        }
+    }
+
+    #[test]
+    fn zero_init_ourselves_and_our_children_are_never_named() {
+        for (pid, parent, allowed) in [
+            (0, Some(0), false),
+            (1, Some(0), false),
+            // Ourselves, our child (Xwayland), a gone process.
+            (50, Some(40), false),
+            (51, Some(50), false),
+            (60, None, false),
+            (70, Some(40), true),
+        ] {
+            assert_eq!(may_name_process(pid, 50, parent), allowed, "pid {pid}");
+        }
+    }
+}
+
 mod window_role_heuristics {
     use super::WmNormalHints;
     use crate::xstate::{WindowRole, WindowRoleHeuristics, WindowTypes, motif};

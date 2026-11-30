@@ -17,6 +17,7 @@ use smithay_client_toolkit::{
     },
 };
 use std::sync::{Mutex, OnceLock, mpsc};
+use sumia_x11::client::sumia_x11_process_manager_v1::SumiaX11ProcessManagerV1;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_callback::WlCallback, wl_compositor::WlCompositor,
     wl_keyboard::WlKeyboard, wl_output::WlOutput, wl_pointer::WlPointer, wl_region::WlRegion,
@@ -27,6 +28,10 @@ use wayland_client::protocol::{
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
     globals::{Global, GlobalList, GlobalListContents},
+};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+    zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
 };
 use wayland_protocols::{
     wp::{
@@ -196,6 +201,10 @@ delegate_noop!(MyWorld: WlSubsurface);
 delegate_noop!(MyWorld: WpLinuxDrmSyncobjManagerV1);
 delegate_noop!(MyWorld: WpLinuxDrmSyncobjSurfaceV1);
 delegate_noop!(MyWorld: WpLinuxDrmSyncobjTimelineV1);
+delegate_noop!(MyWorld: ZwpKeyboardShortcutsInhibitManagerV1);
+// `active` / `inactive` change nothing on the X11 side.
+delegate_noop!(MyWorld: ignore ZwpKeyboardShortcutsInhibitorV1);
+delegate_noop!(MyWorld: SumiaX11ProcessManagerV1);
 
 impl Dispatch<WlRegistry, GlobalListContents> for MyWorld {
     fn event(

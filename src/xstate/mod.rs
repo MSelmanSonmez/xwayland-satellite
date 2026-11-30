@@ -10,11 +10,32 @@ use crate::XConnection;
 use bitflags::bitflags;
 use log::{debug, trace, warn};
 use std::collections::HashMap;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::rc::Rc;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use xcb::{Xid, XidNew, x};
 use xcb_util_cursor::{Cursor, CursorContext};
+
+/// `WM_CLIENT_MACHINE` names this host, or the client did not set it.
+fn is_this_machine(client_machine: &[u8], hostname: &[u8]) -> bool {
+    let name = client_machine
+        .split(|byte| *byte == 0)
+        .next()
+        .unwrap_or(&[]);
+    name.is_empty() || name.eq_ignore_ascii_case(hostname)
+}
+
+/// Whether `pid` may be named as a window's process: never 0, init, ourselves
+/// or a child of ours (Xwayland).
+fn may_name_process(pid: u32, own: u32, parent: Option<u32>) -> bool {
+    pid > 1 && pid != own && parent.is_some_and(|parent| parent != own)
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
 
 // Sometimes we'll get events on windows that have already been destroyed
 #[derive(Debug)]
@@ -711,8 +732,46 @@ impl XState {
         if let Some(parent) = transient_for.and_then(|t| (!role.is_popup()).then_some(t)) {
             server_state.set_transient_for(window, parent);
         }
+        server_state.set_win_process(window, self.open_process(window));
 
         Ok(())
+    }
+
+    /// A pidfd of the local process behind `window`, for the compositor's "End
+    /// task". The pid is the X server's (X-Resource), never `_NET_WM_PID`.
+    /// `None` for a client on another machine, for ourselves and our children
+    /// (Xwayland), or when the server knows no pid.
+    fn open_process(&self, window: x::Window) -> Option<OwnedFd> {
+        let machine = self
+            .connection
+            .wait_for_reply(self.get_property_cookie(
+                window,
+                x::ATOM_WM_CLIENT_MACHINE,
+                x::ATOM_ANY,
+                256,
+            ))
+            .ok()?;
+        // Unset (format 0) or text; anything else says nothing we can trust.
+        let machine: &[u8] = match machine.format() {
+            0 => &[],
+            8 => machine.value(),
+            _ => return None,
+        };
+        if !is_this_machine(machine, rustix::system::uname().nodename().to_bytes()) {
+            return None;
+        }
+        let pid = self.get_pid(window)?;
+        if !may_name_process(pid, std::process::id(), parent_pid(pid)) {
+            return None;
+        }
+        let pidfd = rustix::process::pidfd_open(
+            rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?,
+            rustix::process::PidfdFlags::empty(),
+        )
+        .ok()?;
+        // Still the same client's pid after opening: the pidfd cannot be a
+        // later process that reused the number.
+        (self.get_pid(window) == Some(pid)).then_some(pidfd)
     }
 
     fn get_property_cookie(

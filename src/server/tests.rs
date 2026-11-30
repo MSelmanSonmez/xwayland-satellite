@@ -60,6 +60,10 @@ use wayland_protocols::{
             zxdg_output_v1::{self, ZxdgOutputV1},
         },
     },
+    xwayland::keyboard_grab::zv1::client::{
+        zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1,
+        zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1,
+    },
     xwayland::shell::v1::client::{
         xwayland_shell_v1::XwaylandShellV1, xwayland_surface_v1::XwaylandSurfaceV1,
     },
@@ -3418,3 +3422,126 @@ fn decorations_max_height_int_max() {
 /// See Pointer::handle_event for an explanation.
 #[test]
 fn popup_pointer_motion_workaround() {}
+
+/// The Xwayland side of the grab global, if satellite offers it. Call before
+/// `compositor()`, which consumes the registry events.
+fn grab_manager(f: &mut TestFixture<FakeXConnection>) -> Option<(u32, u32)> {
+    f.run();
+    f.registry
+        .data
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            Ev::<WlRegistry>::Global {
+                name,
+                interface,
+                version,
+            } if interface == ZwpXwaylandKeyboardGrabManagerV1::interface().name => {
+                Some((*name, *version))
+            }
+            _ => None,
+        })
+}
+
+#[test]
+fn keyboard_grab_is_offered_only_with_a_shortcuts_inhibit_manager() {
+    let mut f = TestFixture::new();
+    assert_eq!(grab_manager(&mut f), None);
+
+    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_shortcuts_inhibit_manager());
+    assert!(grab_manager(&mut f).is_some());
+}
+
+#[test]
+fn keyboard_grabs_inhibit_the_compositor_shortcuts() {
+    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_shortcuts_inhibit_manager());
+    let (name, version) = grab_manager(&mut f).expect("grab global");
+    let manager = TestObject::<ZwpXwaylandKeyboardGrabManagerV1>::from_request(
+        &f.registry.obj,
+        Req::<WlRegistry>::Bind {
+            name,
+            id: (ZwpXwaylandKeyboardGrabManagerV1::interface(), version),
+        },
+    );
+    let compositor = f.compositor();
+    let (first, first_id) = f.create_toplevel(&compositor, Window::new(1));
+    let (second, second_id) = f.create_toplevel(&compositor, Window::new(2));
+    let grab = |f: &mut TestFixture<FakeXConnection>, surface: &TestObject<WlSurface>| {
+        let grab = TestObject::<ZwpXwaylandKeyboardGrabV1>::from_request(
+            &manager.obj,
+            Req::<ZwpXwaylandKeyboardGrabManagerV1>::GrabKeyboard {
+                surface: surface.obj.clone(),
+                seat: compositor.seat.obj.clone(),
+            },
+        );
+        f.run();
+        grab
+    };
+    let release = |f: &mut TestFixture<FakeXConnection>,
+                   grab: TestObject<ZwpXwaylandKeyboardGrabV1>| {
+        grab.send_request(Req::<ZwpXwaylandKeyboardGrabV1>::Destroy)
+            .unwrap();
+        f.run();
+    };
+    assert!(f.testwl.inhibited_surfaces().is_empty());
+
+    // Two grabs of one surface hold a single host inhibitor.
+    let one = grab(&mut f, &first);
+    assert_eq!(f.testwl.inhibited_surfaces(), [first_id]);
+    let two = grab(&mut f, &first);
+    release(&mut f, one);
+    assert_eq!(f.testwl.inhibited_surfaces(), [first_id]);
+    release(&mut f, two);
+    assert!(f.testwl.inhibited_surfaces().is_empty());
+
+    // A destroyed surface ends its grab only; the late release is harmless.
+    let on_first = grab(&mut f, &first);
+    let on_second = grab(&mut f, &second);
+    first.send_request(Req::<WlSurface>::Destroy).unwrap();
+    f.run();
+    assert_eq!(f.testwl.inhibited_surfaces(), [second_id]);
+    release(&mut f, on_first);
+    assert_eq!(f.testwl.inhibited_surfaces(), [second_id]);
+    release(&mut f, on_second);
+    assert!(f.testwl.inhibited_surfaces().is_empty());
+}
+
+#[test]
+fn a_toplevel_names_the_process_of_its_window() {
+    use rustix::process::{PidfdFlags, getpid, pidfd_open};
+    for manager in [true, false] {
+        let mut f = TestFixture::new_pre_connect(|testwl| {
+            if manager {
+                testwl.enable_x11_process_manager();
+            }
+        });
+        let compositor = f.compositor();
+        for (id, process) in [(1, true), (2, false)] {
+            let window = Window::new(id);
+            let (buffer, surface) = compositor.create_surface();
+            let data = WindowData {
+                mapped: true,
+                dims: WindowDims {
+                    x: 0,
+                    y: 0,
+                    width: 50,
+                    height: 50,
+                },
+                fullscreen: false,
+            };
+            f.new_window(window, false, data);
+            f.satellite.set_win_process(
+                window,
+                process.then(|| pidfd_open(getpid(), PidfdFlags::empty()).unwrap()),
+            );
+            f.map_window(&compositor, window, &surface.obj, &buffer);
+            f.run();
+            f.run();
+            let toplevel = f.check_new_surface();
+            let named = (manager && process).then(std::process::id);
+            assert_eq!(f.testwl.x11_process(toplevel), named, "window {id}");
+        }
+    }
+}

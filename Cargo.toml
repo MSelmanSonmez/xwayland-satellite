@@ -1,5 +1,5 @@
 [workspace]
-members = ["macros", "testwl", "wl_drm"]
+members = ["macros", "sumia_x11", "testwl", "wl_drm"]
 
 [workspace.dependencies]
 wayland-client = "0.31.11"
@@ -32,7 +32,8 @@ crate-type = ["lib"]
 
 [dependencies]
 bitflags = "2.5.0"
-rustix = { workspace = true, features = ["event"] }
+rustix = { workspace = true, features = ["event", "process", "system"] }
+sumia_x11 = { path = "sumia_x11" }
 wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["client", "server", "staging", "unstable"] }
 wayland-server.workspace = true

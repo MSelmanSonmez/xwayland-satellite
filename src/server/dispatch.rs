@@ -149,6 +149,8 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 if let Some(role) = role.as_mut() {
                     role.destroy();
                 }
+                // A grab ends with its surface.
+                super::grab::end_surface_grabs(&mut state.inhibitors, *entity);
                 client.destroy();
 
                 debug!(

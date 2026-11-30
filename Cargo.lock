@@ -832,6 +832,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
+name = "sumia_x11"
+version = "0.1.0"
+dependencies = [
+ "wayland-client",
+ "wayland-scanner",
+ "wayland-server",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.111"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -869,6 +878,7 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "rustversion",
+ "sumia_x11",
  "wayland-protocols",
  "wayland-server",
  "wl_drm",
@@ -1279,6 +1289,7 @@ dependencies = [
  "rustix",
  "sd-notify",
  "smithay-client-toolkit",
+ "sumia_x11",
  "syslog",
  "testwl",
  "tiny-skia",

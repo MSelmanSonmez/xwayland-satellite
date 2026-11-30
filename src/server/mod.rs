@@ -2,6 +2,7 @@ mod clientside;
 mod decoration;
 mod dispatch;
 mod event;
+mod grab;
 pub(crate) mod selection;
 #[cfg(test)]
 mod tests;
@@ -20,10 +21,16 @@ use rustix::fs::Timespec;
 use smithay_client_toolkit::activation::ActivationState;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
+use sumia_x11::client::sumia_x11_process_manager_v1::SumiaX11ProcessManagerV1;
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+    zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
+};
+use wayland_protocols::xwayland::keyboard_grab::zv1::server::zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1;
 use wayland_client::{
     Connection, EventQueue, Proxy, QueueHandle,
     globals::{Global, registry_queue_init},
@@ -132,6 +139,8 @@ struct WindowData {
     attrs: WindowAttributes,
     output_offset: WindowOutputOffset,
     activation_token: Option<String>,
+    /// pidfd of the local X client that created the window.
+    process: Option<OwnedFd>,
 }
 
 impl WindowData {
@@ -146,6 +155,7 @@ impl WindowData {
             },
             output_offset: WindowOutputOffset::default(),
             activation_token,
+            process: None,
         }
     }
 
@@ -493,6 +503,13 @@ pub struct InnerServerState<S: X11Selection> {
     selection_states: selection::SelectionStates<S>,
     last_kb_serial: Option<(client::wl_seat::WlSeat, u32)>,
     activation_state: Option<ActivationState>,
+    /// Host side of Xwayland's keyboard grabs.
+    shortcuts_inhibit: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    /// One host inhibitor per grabbed (surface, seat) and the number of
+    /// Xwayland grab objects that hold it.
+    inhibitors: HashMap<(Entity, Entity), (ZwpKeyboardShortcutsInhibitorV1, u32)>,
+    /// SumiaWM's private protocol naming the process behind a window.
+    process_manager: Option<SumiaX11ProcessManagerV1>,
     global_output_offset: GlobalOutputOffset,
     global_offset_updated: bool,
     updated_outputs: Vec<Entity>,
@@ -562,6 +579,18 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
 
         let selection_states = selection::SelectionStates::new(&global_list, &qh);
 
+        // Xwayland only asks to grab the keyboard when it sees the grab
+        // global; offer it only if the compositor can honour it.
+        let shortcuts_inhibit = global_list
+            .bind::<ZwpKeyboardShortcutsInhibitManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
+        if shortcuts_inhibit.is_some() {
+            dh.create_global::<InnerServerState<S>, ZwpXwaylandKeyboardGrabManagerV1, _>(1, ());
+        }
+        let process_manager = global_list
+            .bind::<SumiaX11ProcessManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
+
         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
 
         let mut globals_map = HashMap::new();
@@ -594,6 +623,9 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             selection_states,
             last_kb_serial: None,
             activation_state,
+            shortcuts_inhibit,
+            inhibitors: HashMap::new(),
+            process_manager,
             global_output_offset: GlobalOutputOffset {
                 x: GlobalOutputOffsetDimension {
                     owner: None,
@@ -968,6 +1000,21 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         ));
 
         self.windows.insert(window, id);
+    }
+
+    /// The pidfd of the window's X client, or `None` when it has no local
+    /// process of its own. Named to the compositor with the toplevel.
+    pub fn set_win_process(&mut self, window: x::Window, process: Option<OwnedFd>) {
+        let Some(mut data) = self
+            .windows
+            .get(&window)
+            .copied()
+            .and_then(|id| self.world.get::<&mut WindowData>(id).ok())
+        else {
+            debug!("not setting a process for unknown window {window:?}");
+            return;
+        };
+        data.process = process;
     }
 
     pub fn set_override_redirect(&mut self, window: x::Window, override_redirect: bool) {
@@ -1622,6 +1669,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             window.activation_token.clone(),
         ) {
             activation_state.activate::<Self>(&surface, token);
+        }
+
+        if let (Some(manager), Some(process)) = (&self.process_manager, &window.process) {
+            manager.set_process(&surface, process.as_fd());
         }
 
         if let Some(parent) = window.attrs.transient_for {

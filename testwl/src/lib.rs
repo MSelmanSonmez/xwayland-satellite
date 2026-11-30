@@ -2,10 +2,17 @@ use std::collections::{hash_map, HashMap, HashSet};
 #[rustversion::since(1.87)]
 use std::io::PipeWriter;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+use sumia_x11::server::sumia_x11_process_manager_v1::{self, SumiaX11ProcessManagerV1};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::{
+        self, ZwpKeyboardShortcutsInhibitManagerV1,
+    },
+    zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
+};
 use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
@@ -287,6 +294,9 @@ struct State {
     xdg_activation: Option<XdgActivationV1>,
     valid_tokens: HashSet<String>,
     token_counter: u32,
+    inhibitors: Vec<(ZwpKeyboardShortcutsInhibitorV1, SurfaceId)>,
+    /// The pid named by each surface's `set_process` pidfd.
+    x11_processes: HashMap<SurfaceId, u32>,
 }
 
 impl Default for State {
@@ -319,6 +329,8 @@ impl Default for State {
             xdg_activation: None,
             valid_tokens: HashSet::new(),
             token_counter: 0,
+            inhibitors: Vec::new(),
+            x11_processes: HashMap::new(),
         }
     }
 }
@@ -914,6 +926,26 @@ impl Server {
         self.display.flush_clients().unwrap();
     }
 
+    pub fn enable_shortcuts_inhibit_manager(&mut self) {
+        self.dh
+            .create_global::<State, ZwpKeyboardShortcutsInhibitManagerV1, _>(1, ());
+    }
+
+    pub fn enable_x11_process_manager(&mut self) {
+        self.dh
+            .create_global::<State, SumiaX11ProcessManagerV1, _>(1, ());
+    }
+
+    /// The surfaces of the living shortcut inhibitors, one entry each.
+    pub fn inhibited_surfaces(&self) -> Vec<SurfaceId> {
+        self.state.inhibitors.iter().map(|(_, id)| *id).collect()
+    }
+
+    /// The pid named for `surface` through the x11 process protocol.
+    pub fn x11_process(&self, surface: SurfaceId) -> Option<u32> {
+        self.state.x11_processes.get(&surface).copied()
+    }
+
     pub fn move_xdg_output(&mut self, output: &WlOutput, x: i32, y: i32) {
         let xdg = self.state.outputs[output]
             .xdg
@@ -1021,6 +1053,83 @@ simple_global_dispatch!(ZwpTabletManagerV2);
 simple_global_dispatch!(ZxdgDecorationManagerV1);
 simple_global_dispatch!(WpViewporter);
 simple_global_dispatch!(WpFractionalScaleManagerV1);
+simple_global_dispatch!(ZwpKeyboardShortcutsInhibitManagerV1);
+simple_global_dispatch!(SumiaX11ProcessManagerV1);
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        manager: &ZwpKeyboardShortcutsInhibitManagerV1,
+        request: <ZwpKeyboardShortcutsInhibitManagerV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        use zwp_keyboard_shortcuts_inhibit_manager_v1::{Error, Request};
+        match request {
+            Request::InhibitShortcuts { id, surface, .. } => {
+                let surface = SurfaceId::from(&surface);
+                let inhibitor = data_init.init(id, ());
+                if state.inhibitors.iter().any(|(_, held)| *held == surface) {
+                    manager.post_error(Error::AlreadyInhibited, "already inhibited");
+                    return;
+                }
+                state.inhibitors.push((inhibitor, surface));
+            }
+            Request::Destroy => {}
+            _ => todo!(),
+        }
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &ZwpKeyboardShortcutsInhibitorV1,
+        _: <ZwpKeyboardShortcutsInhibitorV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _: wayland_server::backend::ClientId,
+        inhibitor: &ZwpKeyboardShortcutsInhibitorV1,
+        _: &(),
+    ) {
+        state.inhibitors.retain(|(held, _)| held != inhibitor);
+    }
+}
+
+impl Dispatch<SumiaX11ProcessManagerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &SumiaX11ProcessManagerV1,
+        request: <SumiaX11ProcessManagerV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        use sumia_x11_process_manager_v1::Request;
+        if let Request::SetProcess { surface, pidfd } = request {
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))
+                .expect("fdinfo");
+            let pid = info
+                .lines()
+                .find_map(|line| line.strip_prefix("Pid:"))
+                .expect("not a pidfd")
+                .trim()
+                .parse()
+                .unwrap();
+            state.x11_processes.insert(SurfaceId::from(&surface), pid);
+        }
+    }
+}
 simple_global_dispatch!(ZwpPointerConstraintsV1);
 
 impl Dispatch<ZwpTabletManagerV2, ()> for State {
