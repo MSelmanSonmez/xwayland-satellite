@@ -37,6 +37,8 @@ use wayland_client::{
     protocol as client,
 };
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+use wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
+use wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{self};
 use wayland_protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use wayland_protocols::{
@@ -119,6 +121,8 @@ struct WindowAttributes {
     group: Option<x::Window>,
     decorations: Option<Decorations>,
     transient_for: Option<x::Window>,
+    /// `_NET_WM_STATE_MODAL`.
+    modal: bool,
 }
 
 impl WindowAttributes {
@@ -225,6 +229,9 @@ impl SurfaceRole {
                 if let Some(decoration) = t.decoration.wl.take() {
                     decoration.destroy();
                 }
+                if let Some(dialog) = t.dialog.take() {
+                    dialog.destroy();
+                }
                 t.toplevel.destroy();
                 t.xdg.surface.destroy();
             }
@@ -251,6 +258,8 @@ struct ToplevelData {
     xdg: XdgSurfaceData,
     fullscreen: bool,
     decoration: DecorationsData,
+    /// Made for a window that has been modal.
+    dialog: Option<XdgDialogV1>,
 }
 
 #[derive(Debug)]
@@ -455,6 +464,9 @@ impl<S: X11Selection> XConnection for NoConnection<S> {
     fn set_minimized(&mut self, _: x::Window, _: bool) {
         debug!("could not toggle minimized without XWayland initialized");
     }
+    fn set_modal(&mut self, _: x::Window, _: bool) {
+        debug!("could not toggle modal without XWayland initialized");
+    }
     fn set_window_dims(&mut self, _: x::Window, _: crate::server::PendingSurfaceState) -> bool {
         debug!("could not set window dimensions without XWayland initialized");
         false
@@ -500,6 +512,7 @@ pub struct InnerServerState<S: X11Selection> {
     viewporter: WpViewporter,
     fractional_scale: Option<WpFractionalScaleManagerV1>,
     decoration_manager: Option<ZxdgDecorationManagerV1>,
+    dialog_manager: Option<XdgWmDialogV1>,
     selection_states: selection::SelectionStates<S>,
     last_kb_serial: Option<(client::wl_seat::WlSeat, u32)>,
     activation_state: Option<ActivationState>,
@@ -577,6 +590,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
 
+        let dialog_manager = global_list.bind::<XdgWmDialogV1, _, _>(&qh, 1..=1, ()).ok();
+
         let selection_states = selection::SelectionStates::new(&global_list, &qh);
 
         // Xwayland only asks to grab the keyboard when it sees the grab
@@ -641,6 +656,7 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             new_scale: None,
             current_scale: 1.0,
             decoration_manager,
+            dialog_manager,
             world,
         };
         Self {
@@ -907,6 +923,22 @@ impl<C: XConnection> ServerState<C> {
             warn!("Tried to set an unmapped toplevel or non toplevel minimized: {window:?}");
         }
         self.connection.set_minimized(window, minimized);
+    }
+
+    /// A `_NET_WM_STATE` request for `_NET_WM_STATE_MODAL`.
+    pub fn change_modal(&mut self, window: x::Window, state: super::xstate::SetState) {
+        use crate::xstate::SetState;
+        let Some(current) = self.inner.is_modal(window) else {
+            warn!("Tried to set unknown window {window:?} modal");
+            return;
+        };
+        let modal = match state {
+            SetState::Add => true,
+            SetState::Remove => false,
+            SetState::Toggle => !current,
+        };
+        self.inner.set_modal(window, modal);
+        self.connection.set_modal(window, modal);
     }
 
     fn close_x_window(&mut self, window: x::Window) {
@@ -1361,6 +1393,46 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         win.attrs.transient_for = Some(parent);
     }
 
+    fn is_modal(&self, window: x::Window) -> Option<bool> {
+        let entity = self.windows.get(&window).copied()?;
+        let data = self.world.entity(entity).ok()?;
+        data.get::<&WindowData>().map(|win| win.attrs.modal)
+    }
+
+    pub fn set_modal(&mut self, window: x::Window, modal: bool) {
+        let Some(data) = self
+            .windows
+            .get(&window)
+            .copied()
+            .and_then(|id| self.world.entity(id).ok())
+        else {
+            return;
+        };
+        let Some(mut win) = data.get::<&mut WindowData>() else {
+            return;
+        };
+        win.attrs.modal = modal;
+        // Not mapped yet: the toplevel takes it when it is created.
+        let Some(mut role) = data.get::<&mut SurfaceRole>() else {
+            return;
+        };
+        let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role else {
+            return;
+        };
+        match &toplevel.dialog {
+            Some(dialog) if modal => dialog.set_modal(),
+            Some(dialog) => dialog.unset_modal(),
+            None if modal => {
+                toplevel.dialog = self.dialog_manager.as_ref().map(|manager| {
+                    let dialog = manager.get_xdg_dialog(&toplevel.toplevel, &self.qh, ());
+                    dialog.set_modal();
+                    dialog
+                });
+            }
+            None => {}
+        }
+    }
+
     pub fn activate_window(&mut self, window: x::Window) {
         let Some(activation_state) = self.activation_state.as_ref() else {
             return;
@@ -1697,6 +1769,16 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             }
         }
 
+        let dialog = self
+            .dialog_manager
+            .as_ref()
+            .filter(|_| window.attrs.modal)
+            .map(|manager| {
+                let dialog = manager.get_xdg_dialog(&toplevel, &self.qh, ());
+                dialog.set_modal();
+                dialog
+            });
+
         drop(window);
         drop(group);
         drop(surface);
@@ -1716,6 +1798,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 wl: wl_decoration,
                 satellite: sat_decoration,
             },
+            dialog,
         }
     }
 

@@ -386,6 +386,7 @@ xcb::atoms_struct! {
         xsettings_setting => b"_XSETTINGS_SETTINGS",
         resource_manager => b"RESOURCE_MANAGER",
         moveresize => b"_NET_WM_MOVERESIZE",
+        net_wm_state_modal => b"_NET_WM_STATE_MODAL" only_if_exists = false,
     }
 }
 
@@ -1030,6 +1031,70 @@ fn input_focus() {
     check_focus(x::WINDOW_NONE);
 
     f.wm_delete_window(&mut connection, win1, surface1);
+}
+
+#[test]
+fn x11_modal() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let net_wm_state = connection.atoms.net_wm_state;
+    let modal_atom = connection.atoms.net_wm_state_modal;
+    let is_modal =
+        |f: &mut Fixture, surface| f.testwl.get_surface_data(surface).unwrap().toplevel().modal;
+
+    let main = connection.new_window(connection.root, 0, 0, 200, 200, false);
+    let main_surface = f.map_as_toplevel(&mut connection, main);
+
+    let plain = connection.new_window(connection.root, 0, 0, 50, 50, false);
+    connection.set_property(
+        plain,
+        x::ATOM_WINDOW,
+        connection.atoms.transient_for,
+        &[main],
+    );
+    let plain_surface = f.map_as_toplevel(&mut connection, plain);
+    assert!(!is_modal(&mut f, plain_surface));
+
+    // Modal already when the window is mapped
+    let dialog = connection.new_window(connection.root, 0, 0, 50, 50, false);
+    connection.set_property(
+        dialog,
+        x::ATOM_WINDOW,
+        connection.atoms.transient_for,
+        &[main],
+    );
+    connection.set_property(dialog, x::ATOM_ATOM, net_wm_state, &[modal_atom]);
+    let dialog_surface = f.map_as_toplevel(&mut connection, dialog);
+    assert!(is_modal(&mut f, dialog_surface));
+    assert!(!is_modal(&mut f, main_surface));
+
+    // Changed afterwards through the window manager
+    for (action, expected) in [
+        (SetState::Remove, false),
+        (SetState::Add, true),
+        (SetState::Toggle, false),
+        (SetState::Toggle, true),
+    ] {
+        connection.send_client_message(&x::ClientMessageEvent::new(
+            dialog,
+            net_wm_state,
+            x::ClientMessageData::Data32([action as u32, modal_atom.resource_id(), 0, 0, 0]),
+        ));
+        f.wait_and_dispatch();
+        assert_eq!(is_modal(&mut f, dialog_surface), expected);
+
+        let reply = connection.get_reply(&x::GetProperty {
+            delete: false,
+            window: dialog,
+            property: net_wm_state,
+            r#type: x::ATOM_ATOM,
+            long_offset: 0,
+            long_length: 8,
+        });
+        assert_eq!(reply.value::<x::Atom>().contains(&modal_atom), expected);
+    }
+    assert!(!is_modal(&mut f, plain_surface));
 }
 
 #[test]

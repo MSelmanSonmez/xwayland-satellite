@@ -316,6 +316,7 @@ impl XState {
                 self.atoms.wm_fullscreen,
                 self.atoms.net_wm_state_maximized_vert,
                 self.atoms.net_wm_state_maximized_horz,
+                self.atoms.net_wm_state_modal,
                 self.atoms.moveresize,
             ],
         );
@@ -587,6 +588,9 @@ impl XState {
                         {
                             maximize = true;
                         }
+                        x if x == self.atoms.net_wm_state_modal => {
+                            server_state.change_modal(e.window(), action);
+                        }
                         _ => {}
                     }
                 }
@@ -732,6 +736,11 @@ impl XState {
         if let Some(parent) = transient_for.and_then(|t| (!role.is_popup()).then_some(t)) {
             server_state.set_transient_for(window, parent);
         }
+        let modal = server_state
+            .connection
+            .get_net_wm_state_atoms(window)
+            .contains(&self.atoms.net_wm_state_modal);
+        server_state.set_modal(window, modal);
         server_state.set_win_process(window, self.open_process(window));
 
         Ok(())
@@ -997,6 +1006,7 @@ xcb::atoms_struct! {
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
         net_wm_state_maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
         net_wm_state_maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
+        net_wm_state_modal => b"_NET_WM_STATE_MODAL" only_if_exists = false,
         wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
@@ -1511,6 +1521,27 @@ impl XConnection for RealConnection {
             })
         {
             warn!("Failed to set maximized state on {window:?} ({e})");
+        }
+    }
+
+    fn set_modal(&mut self, window: x::Window, modal: bool) {
+        let mut current = self.get_net_wm_state_atoms(window);
+        let atom = self.atoms.net_wm_state_modal;
+        current.retain(|&a| a != atom);
+        if modal {
+            current.push(atom);
+        }
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
+                mode: x::PropMode::Replace,
+                window,
+                property: self.atoms.net_wm_state,
+                r#type: x::ATOM_ATOM,
+                data: &current,
+            })
+        {
+            warn!("Failed to set modal state on {window:?} ({e})");
         }
     }
 

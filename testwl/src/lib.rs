@@ -54,6 +54,10 @@ use wayland_protocols::{
             zxdg_decoration_manager_v1::{self, ZxdgDecorationManagerV1},
             zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
         },
+        dialog::v1::server::{
+            xdg_dialog_v1::{self, XdgDialogV1},
+            xdg_wm_dialog_v1::{self, XdgWmDialogV1},
+        },
         shell::server::{
             xdg_popup::{self, XdgPopup},
             xdg_positioner::{self, XdgPositioner},
@@ -173,6 +177,7 @@ pub struct Toplevel {
         ZxdgToplevelDecorationV1,
         Option<zxdg_toplevel_decoration_v1::Mode>,
     )>,
+    pub modal: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -493,6 +498,7 @@ impl Server {
         let decorations_global = dh.create_global::<State, ZxdgDecorationManagerV1, _>(1, ());
         dh.create_global::<State, WpViewporter, _>(1, ());
         dh.create_global::<State, ZwpPointerConstraintsV1, _>(1, ());
+        dh.create_global::<State, XdgWmDialogV1, _>(1, ());
         global_noop!(ZwpLinuxDmabufV1);
         global_noop!(ZwpRelativePointerManagerV1);
         global_noop!(WpLinuxDrmSyncobjManagerV1);
@@ -1055,6 +1061,44 @@ simple_global_dispatch!(WpViewporter);
 simple_global_dispatch!(WpFractionalScaleManagerV1);
 simple_global_dispatch!(ZwpKeyboardShortcutsInhibitManagerV1);
 simple_global_dispatch!(SumiaX11ProcessManagerV1);
+simple_global_dispatch!(XdgWmDialogV1);
+
+impl Dispatch<XdgWmDialogV1, ()> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &XdgWmDialogV1,
+        request: xdg_wm_dialog_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        if let xdg_wm_dialog_v1::Request::GetXdgDialog { id, toplevel } = request {
+            data_init.init(id, *toplevel.data::<SurfaceId>().unwrap());
+        }
+    }
+}
+
+impl Dispatch<XdgDialogV1, SurfaceId> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &XdgDialogV1,
+        request: xdg_dialog_v1::Request,
+        surface_id: &SurfaceId,
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        let modal = matches!(request, xdg_dialog_v1::Request::SetModal);
+        if let Some(SurfaceRole::Toplevel(toplevel)) = state
+            .surfaces
+            .get_mut(surface_id)
+            .and_then(|data| data.role.as_mut())
+        {
+            toplevel.modal = modal;
+        }
+    }
+}
 
 impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for State {
     fn request(
@@ -1806,6 +1850,7 @@ impl Dispatch<XdgSurface, SurfaceId> for State {
                     title: None,
                     app_id: None,
                     decoration: None,
+                    modal: false,
                 };
                 let data = state.surfaces.get_mut(surface_id).unwrap();
                 data.role = Some(SurfaceRole::Toplevel(t));

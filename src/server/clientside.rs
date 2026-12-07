@@ -195,6 +195,8 @@ delegate_noop!(MyWorld: ZwpPointerConstraintsV1);
 delegate_noop!(MyWorld: ZwpTabletManagerV2);
 delegate_noop!(MyWorld: XdgActivationV1);
 delegate_noop!(MyWorld: ZxdgDecorationManagerV1);
+delegate_noop!(MyWorld: wayland_protocols::xdg::dialog::v1::client::xdg_wm_dialog_v1::XdgWmDialogV1);
+delegate_noop!(MyWorld: wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1);
 delegate_noop!(MyWorld: WpFractionalScaleManagerV1);
 delegate_noop!(MyWorld: ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(MyWorld: WlSubsurface);

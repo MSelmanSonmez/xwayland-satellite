@@ -230,6 +230,11 @@ impl super::XConnection for FakeXConnection {
     }
 
     #[track_caller]
+    fn set_modal(&mut self, _: xcb::x::Window, _: bool) {
+        log::debug!("FakeXConnection::set_modal is a no-op in unit tests");
+    }
+
+    #[track_caller]
     fn set_window_dims(&mut self, window: Window, state: super::PendingSurfaceState) -> bool {
         self.window_mut(window).dims = WindowDims {
             x: state.x as _,
