@@ -387,6 +387,7 @@ xcb::atoms_struct! {
         resource_manager => b"RESOURCE_MANAGER",
         moveresize => b"_NET_WM_MOVERESIZE",
         net_wm_state_modal => b"_NET_WM_STATE_MODAL" only_if_exists = false,
+        net_wm_state_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
     }
 }
 
@@ -1095,6 +1096,28 @@ fn x11_modal() {
         assert_eq!(reply.value::<x::Atom>().contains(&modal_atom), expected);
     }
     assert!(!is_modal(&mut f, plain_surface));
+
+    // Going fullscreen and back leaves the modal state on the property
+    let fullscreen = connection.atoms.net_wm_state_fullscreen;
+    for (action, expected) in [(SetState::Add, true), (SetState::Remove, false)] {
+        connection.send_client_message(&x::ClientMessageEvent::new(
+            dialog,
+            net_wm_state,
+            x::ClientMessageData::Data32([action as u32, fullscreen.resource_id(), 0, 0, 0]),
+        ));
+        f.wait_and_dispatch();
+        let reply = connection.get_reply(&x::GetProperty {
+            delete: false,
+            window: dialog,
+            property: net_wm_state,
+            r#type: x::ATOM_ATOM,
+            long_offset: 0,
+            long_length: 8,
+        });
+        let atoms = reply.value::<x::Atom>();
+        assert_eq!(atoms.contains(&fullscreen), expected, "{atoms:?}");
+        assert!(atoms.contains(&modal_atom), "{atoms:?}");
+    }
 }
 
 #[test]

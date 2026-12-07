@@ -1476,11 +1476,13 @@ impl XConnection for RealConnection {
     }
 
     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
-        let data = if fullscreen {
-            std::slice::from_ref(&self.atoms.wm_fullscreen)
-        } else {
-            &[]
-        };
+        // The other states (maximized, modal) stay on the property.
+        let mut current = self.get_net_wm_state_atoms(window);
+        let atom = self.atoms.wm_fullscreen;
+        current.retain(|&a| a != atom);
+        if fullscreen {
+            current.push(atom);
+        }
 
         if let Err(e) = self
             .connection
@@ -1489,7 +1491,7 @@ impl XConnection for RealConnection {
                 window,
                 property: self.atoms.net_wm_state,
                 r#type: x::ATOM_ATOM,
-                data,
+                data: &current,
             })
         {
             warn!("Failed to set fullscreen state on {window:?} ({e})");
