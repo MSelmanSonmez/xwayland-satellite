@@ -123,11 +123,22 @@ struct WindowAttributes {
     transient_for: Option<x::Window>,
     /// `_NET_WM_STATE_MODAL`.
     modal: bool,
+    /// `_NET_WM_WINDOW_OPACITY` is 0.
+    transparent: bool,
 }
 
 impl WindowAttributes {
     fn require_wm_focus(&self) -> bool {
         !self.override_redirect && (self.has_take_focus || self.accepts_input)
+    }
+
+    /// An override-redirect window made fully transparent gets no xdg role,
+    /// so the compositor never draws it. An X compositing manager does not
+    /// show such a window either, but its pixels are still there: the
+    /// container window of `xembedsniproxy` is black, has opacity 0 and is
+    /// moved under every tray click, where it would show as a black square.
+    fn invisible(&self) -> bool {
+        self.override_redirect && self.transparent
     }
 }
 
@@ -1062,6 +1073,28 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             .unwrap()
             .attrs
             .override_redirect = override_redirect;
+    }
+
+    /// `_NET_WM_WINDOW_OPACITY` (`None`: unset). A mapped window that stops
+    /// being invisible (see `WindowAttributes::invisible`) gets its role now.
+    pub fn set_win_opacity(&mut self, window: x::Window, opacity: Option<u32>) {
+        let Some(id) = self.windows.get(&window).copied() else {
+            debug!("not setting opacity for unknown window {window:?}");
+            return;
+        };
+        let shown_now = {
+            let mut data = self.world.get::<&mut WindowData>(id).unwrap();
+            let was_invisible = data.attrs.invisible();
+            data.attrs.transparent = opacity == Some(0);
+            was_invisible && !data.attrs.invisible() && data.mapped
+        };
+        if shown_now
+            && self.world.get::<&client::wl_surface::WlSurface>(id).is_ok()
+            && self.world.get::<&SurfaceRole>(id).is_err()
+            && self.create_role_window(window, id)
+        {
+            self.activate_window(window);
+        }
     }
 
     pub fn set_window_role(&mut self, window: x::Window, role: WindowRole) {

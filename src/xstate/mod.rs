@@ -711,6 +711,8 @@ impl XState {
         let transient_for = self.get_transient_for(window)?;
         let override_redirect = self.get_override_redirect(window)?;
         server_state.set_override_redirect(window, override_redirect);
+        let opacity = self.get_window_opacity(window)?;
+        server_state.set_win_opacity(window, opacity);
 
         let window_types = self
             .get_net_wm_window_types(window)?
@@ -900,6 +902,24 @@ impl XState {
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
+    /// `_NET_WM_WINDOW_OPACITY` (CARDINAL/32); `None` when unset or malformed.
+    fn get_window_opacity(&self, window: x::Window) -> XResult<Option<u32>> {
+        let cookie = self.get_property_cookie(
+            window,
+            self.atoms.net_wm_window_opacity,
+            x::ATOM_CARDINAL,
+            1,
+        );
+        let resolver = |reply: x::GetPropertyReply| {
+            (reply.format() == 32)
+                .then(|| reply.value::<u32>().first().copied())
+                .flatten()
+        };
+        PropertyCookieWrapper::new(&self.connection, cookie)
+            .resolve(resolver)
+            .map(Option::flatten)
+    }
+
     fn get_override_redirect(&self, window: x::Window) -> XResult<bool> {
         self.connection
             .wait_for_reply(
@@ -934,6 +954,15 @@ impl XState {
         server_state: &mut super::RealServerState,
     ) {
         if self.handle_selection_property_change(&event) {
+            return;
+        }
+        if event.atom() == self.atoms.net_wm_window_opacity {
+            let window = event.window();
+            let opacity = match event.state() {
+                x::Property::Delete => None,
+                _ => unwrap_or_skip_bad_window_ret!(self.get_window_opacity(window)),
+            };
+            server_state.set_win_opacity(window, opacity);
             return;
         }
         if event.state() == x::Property::Delete {
@@ -1026,6 +1055,7 @@ xcb::atoms_struct! {
         primary => b"PRIMARY" only_if_exists = false,
         primary_targets => b"_primary_targets" only_if_exists = false,
         moveresize => b"_NET_WM_MOVERESIZE" only_if_exists = false,
+        net_wm_window_opacity => b"_NET_WM_WINDOW_OPACITY" only_if_exists = false,
     }
 }
 

@@ -1274,6 +1274,67 @@ fn popup_window_changes_surface() {
 }
 
 #[test]
+fn transparent_override_redirect_window_is_not_shown_until_it_turns_opaque() {
+    // xembedsniproxy's container: override-redirect, black, opacity 0.
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.create_toplevel(&comp, Window::new(1));
+
+    let container = Window::new(2);
+    let (buffer, surface) = comp.create_surface();
+    let data = WindowData {
+        mapped: true,
+        dims: WindowDims {
+            x: 300,
+            y: 200,
+            width: 32,
+            height: 32,
+        },
+        fullscreen: false,
+    };
+    f.new_window(container, true, data);
+    f.satellite.set_win_opacity(container, Some(0));
+    f.map_window(&comp, container, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    assert!(
+        f.testwl.get_surface_data(id).unwrap().role.is_none(),
+        "a transparent override-redirect window got a role"
+    );
+
+    f.satellite.set_win_opacity(container, Some(u32::MAX));
+    f.run();
+    assert!(
+        matches!(
+            f.testwl.get_surface_data(id).unwrap().role,
+            Some(testwl::SurfaceRole::Popup(_))
+        ),
+        "an opaque override-redirect window is shown again"
+    );
+}
+
+#[test]
+fn transparent_managed_window_is_still_shown() {
+    // Only override-redirect windows are hidden: a managed window that fades
+    // in from opacity 0 must not stay invisible.
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let window = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    f.new_window(window, false, WindowData::default());
+    f.satellite.set_win_opacity(window, Some(0));
+    f.map_window(&comp, window, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    assert!(
+        matches!(
+            f.testwl.get_surface_data(id).unwrap().role,
+            Some(testwl::SurfaceRole::Toplevel(_))
+        ),
+        "role: {:?}",
+        f.testwl.get_surface_data(id).unwrap().role
+    );
+}
+
+#[test]
 fn override_redirect_window_after_toplevel_close() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     let win1 = Window::new(1);
