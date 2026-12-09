@@ -1,4 +1,5 @@
 mod clientside;
+mod cursor;
 mod decoration;
 mod dispatch;
 mod event;

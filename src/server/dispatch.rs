@@ -97,12 +97,23 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
         let client = data.get::<&client::wl_surface::WlSurface>().unwrap();
 
         let mut cmd = CommandBuffer::new();
+        let mut attached = false;
 
         match request {
             Request::<WlSurface>::Attach { buffer, x, y } => {
                 if buffer.is_none() {
                     trace!("xwayland attached null buffer to {client:?}");
                 }
+                let size = buffer.as_ref().and_then(|b| {
+                    let entity: Entity = b.data().copied()?;
+                    state
+                        .world
+                        .get::<&super::cursor::BufferSize>(entity)
+                        .ok()
+                        .map(|size| *size)
+                });
+                cmd.insert_one(*entity, super::cursor::AttachedBuffer(size));
+                attached = true;
                 let buffer = buffer.as_ref().map(|b| {
                     let entity: Entity = b.data().copied().unwrap();
                     state
@@ -182,6 +193,10 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
         drop(role);
 
         cmd.run_on(&mut state.world);
+        if attached {
+            // Before Xwayland's commit of this buffer, so both apply together.
+            super::cursor::update_cursor_viewport(&state.world, *entity);
+        }
     }
 }
 
@@ -305,7 +320,8 @@ impl<S: X11Selection> Dispatch<WlShmPool, client::wl_shm_pool::WlShmPool> for In
                     entity,
                 );
                 let server = data_init.init(id, entity);
-                state.world.spawn_at(entity, (client, server));
+                let size = super::cursor::BufferSize { width, height };
+                state.world.spawn_at(entity, (client, server, size));
             }
             Request::<WlShmPool>::Resize { size } => {
                 c_pool.resize(size);
@@ -360,6 +376,17 @@ impl<S: X11Selection> Dispatch<WlPointer, Entity> for InnerServerState<S> {
                 hotspot_y,
                 surface,
             } => {
+                // The image is in X pixels of the window under the pointer.
+                let scale = state
+                    .world
+                    .get::<&SurfaceScaleFactor>(*entity)
+                    .map_or(1.0, |scale| scale.0);
+                let (hotspot_x, hotspot_y) =
+                    super::cursor::cursor_hotspot(hotspot_x, hotspot_y, scale);
+                if let Some(e) = surface.as_ref().and_then(|s| s.data().copied()) {
+                    super::cursor::set_cursor_surface(&mut state.world, e, scale);
+                }
+
                 let c_pointer = state
                     .world
                     .get::<&client::wl_pointer::WlPointer>(*entity)

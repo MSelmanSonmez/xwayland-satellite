@@ -269,6 +269,8 @@ pub struct LockedPointer {
 struct PointerState {
     pointer: WlPointer,
     locked: Option<LockedPointer>,
+    /// Surface and hotspot of the last `wl_pointer.set_cursor`.
+    cursor: Option<(Option<SurfaceId>, i32, i32)>,
 }
 
 struct State {
@@ -680,6 +682,12 @@ impl Server {
     #[track_caller]
     pub fn pointer(&self) -> &WlPointer {
         self.state.pointer.as_ref().map(|p| &p.pointer).unwrap()
+    }
+
+    /// Surface and hotspot of the last `wl_pointer.set_cursor`.
+    #[track_caller]
+    pub fn cursor(&self) -> Option<(Option<SurfaceId>, i32, i32)> {
+        self.state.pointer.as_ref().unwrap().cursor
     }
 
     #[track_caller]
@@ -1573,6 +1581,7 @@ impl Dispatch<WlSeat, ()> for State {
                 state.pointer = Some(PointerState {
                     pointer: data_init.init(id, ()),
                     locked: None,
+                    cursor: None,
                 });
             }
             wl_seat::Request::GetKeyboard { id } => {
@@ -1601,7 +1610,16 @@ impl Dispatch<WlPointer, ()> for State {
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
-            wl_pointer::Request::SetCursor { surface, .. } => {
+            wl_pointer::Request::SetCursor {
+                surface,
+                hotspot_x,
+                hotspot_y,
+                ..
+            } => {
+                if let Some(pointer) = state.pointer.as_mut() {
+                    pointer.cursor =
+                        Some((surface.as_ref().map(SurfaceId::from), hotspot_x, hotspot_y));
+                }
                 if let Some(surface) = surface {
                     let data = state.surfaces.get_mut(&SurfaceId::from(&surface)).unwrap();
 

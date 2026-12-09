@@ -3611,3 +3611,172 @@ fn a_toplevel_names_the_process_of_its_window() {
         }
     }
 }
+
+/// A toplevel shown at `preferred_scale / 120` (`None`: no fractional scale event).
+fn cursor_test_toplevel(
+    f: &mut TestFixture<FakeXConnection>,
+    comp: &Compositor,
+    output: &wayland_server::protocol::wl_output::WlOutput,
+    window: Window,
+    preferred_scale: Option<u32>,
+) -> testwl::SurfaceId {
+    let (_, id) = f.create_toplevel(comp, window);
+    if let Some(preferred_scale) = preferred_scale {
+        let data = f.testwl.get_surface_data(id).unwrap();
+        data.fractional
+            .as_ref()
+            .expect("No fractional scale for surface")
+            .preferred_scale(preferred_scale);
+    }
+    f.testwl.move_surface_to_output(id, output);
+    f.run();
+    f.run();
+    id
+}
+
+/// The compositor moves the pointer onto `surface`.
+fn cursor_test_enter(
+    f: &mut TestFixture<FakeXConnection>,
+    surface: testwl::SurfaceId,
+    serial: u32,
+) {
+    let surface = f.testwl.get_surface_data(surface).unwrap().surface.clone();
+    f.testwl.pointer().enter(serial, &surface, 10.0, 10.0);
+    f.run();
+    f.run();
+}
+
+/// Xwayland's cursor update (`xwl_seat_set_cursor`): `wl_pointer.set_cursor` with the X
+/// hotspot, then a `size`x`size` wl_shm image attached and committed on the cursor surface.
+fn cursor_test_set_cursor(
+    f: &mut TestFixture<FakeXConnection>,
+    comp: &Compositor,
+    pointer: &TestObject<WlPointer>,
+    cursor: &TestObject<WlSurface>,
+    size: i32,
+    hotspot: (i32, i32),
+) {
+    let fd = unsafe { BorrowedFd::borrow_raw(0) };
+    let pool = TestObject::<WlShmPool>::from_request(
+        &comp.shm.obj,
+        Req::<WlShm>::CreatePool { fd, size: 1024 },
+    );
+    let buffer = TestObject::<WlBuffer>::from_request(
+        &pool.obj,
+        Req::<WlShmPool>::CreateBuffer {
+            offset: 0,
+            width: size,
+            height: size,
+            stride: size * 4,
+            format: WEnum::Value(Format::Argb8888),
+        },
+    );
+    pointer
+        .send_request(Req::<WlPointer>::SetCursor {
+            serial: 1,
+            surface: Some(cursor.obj.clone()),
+            hotspot_x: hotspot.0,
+            hotspot_y: hotspot.1,
+        })
+        .unwrap();
+    cursor
+        .send_request(Req::<WlSurface>::Attach {
+            buffer: Some(buffer.obj.clone()),
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+    cursor.send_request(Req::<WlSurface>::Commit {}).unwrap();
+    f.run();
+    f.run();
+}
+
+/// Cursor viewport destination and `set_cursor` hotspot the compositor got for an X cursor
+/// image of `size` pixels over a window shown at `preferred_scale / 120`.
+fn cursor_at_scale(
+    preferred_scale: Option<u32>,
+    size: i32,
+    hotspot: (i32, i32),
+) -> ((i32, i32), (i32, i32)) {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let (_, output) = f.new_output(0, 0);
+    let toplevel = cursor_test_toplevel(&mut f, &comp, &output, Window::new(1), preferred_scale);
+    cursor_test_enter(&mut f, toplevel, 7);
+
+    let cursor = TestObject::<WlSurface>::from_request(
+        &comp.compositor.obj,
+        Req::<WlCompositor>::CreateSurface {},
+    );
+    f.run();
+    let cursor_id = f.check_new_surface();
+    cursor_test_set_cursor(&mut f, &comp, &pointer, &cursor, size, hotspot);
+
+    let (surface, hotspot_x, hotspot_y) = f.testwl.cursor().expect("No set_cursor");
+    assert_eq!(surface, Some(cursor_id));
+    let data = f.testwl.get_surface_data(cursor_id).unwrap();
+    assert_eq!(data.role, Some(testwl::SurfaceRole::Cursor));
+    let viewport = data.viewport.as_ref().expect("Missing viewport");
+    ((viewport.width, viewport.height), (hotspot_x, hotspot_y))
+}
+
+#[test]
+fn xwayland_cursor_maps_one_image_pixel_to_one_screen_pixel_at_fractional_scale() {
+    // 40 X pixels at 1.25 are 32 logical pixels: drawn 1:1, not 32 -> 40 upscaled.
+    assert_eq!(cursor_at_scale(Some(150), 40, (5, 10)), ((32, 32), (4, 8)));
+}
+
+#[test]
+fn xwayland_cursor_maps_one_image_pixel_to_one_screen_pixel_at_scale_2() {
+    assert_eq!(cursor_at_scale(Some(240), 64, (10, 6)), ((32, 32), (5, 3)));
+}
+
+#[test]
+fn xwayland_cursor_is_left_alone_at_scale_1() {
+    assert_eq!(cursor_at_scale(Some(120), 32, (3, 4)), ((-1, -1), (3, 4)));
+    assert_eq!(cursor_at_scale(None, 32, (3, 4)), ((-1, -1), (3, 4)));
+}
+
+#[test]
+fn xwayland_cursor_follows_the_scale_of_the_window_under_the_pointer() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let (_, laptop) = f.new_output(0, 0);
+    let (_, external) = f.new_output(1000, 0);
+    let scaled = cursor_test_toplevel(&mut f, &comp, &laptop, Window::new(1), Some(150));
+    let unscaled = cursor_test_toplevel(&mut f, &comp, &external, Window::new(2), Some(120));
+
+    let cursor = TestObject::<WlSurface>::from_request(
+        &comp.compositor.obj,
+        Req::<WlCompositor>::CreateSurface {},
+    );
+    f.run();
+    let cursor_id = f.check_new_surface();
+    let viewport = |f: &TestFixture<FakeXConnection>| {
+        let data = f.testwl.get_surface_data(cursor_id).unwrap();
+        let viewport = data.viewport.as_ref().unwrap();
+        (viewport.width, viewport.height)
+    };
+
+    cursor_test_enter(&mut f, scaled, 7);
+    cursor_test_set_cursor(&mut f, &comp, &pointer, &cursor, 40, (5, 5));
+    assert_eq!(viewport(&f), (32, 32));
+    assert_eq!(f.testwl.cursor(), Some((Some(cursor_id), 4, 4)));
+
+    cursor_test_enter(&mut f, unscaled, 8);
+    cursor_test_set_cursor(&mut f, &comp, &pointer, &cursor, 40, (5, 5));
+    assert_eq!(viewport(&f), (-1, -1), "destination unset again at scale 1");
+    assert_eq!(f.testwl.cursor(), Some((Some(cursor_id), 5, 5)));
+
+    cursor_test_enter(&mut f, scaled, 9);
+    cursor_test_set_cursor(&mut f, &comp, &pointer, &cursor, 40, (5, 5));
+    assert_eq!(viewport(&f), (32, 32));
+}
