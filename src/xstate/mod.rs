@@ -160,7 +160,8 @@ impl XState {
                 value_list: &[x::Cw::EventMask(
                     x::EventMask::SUBSTRUCTURE_REDIRECT // To have Xwayland send us WL_SURFACE_ID
                     | x::EventMask::SUBSTRUCTURE_NOTIFY // To get notified whenever new windows are created
-                    | x::EventMask::RESIZE_REDIRECT,
+                    | x::EventMask::RESIZE_REDIRECT
+                    | x::EventMask::PROPERTY_CHANGE, // To follow cursor settings in RESOURCE_MANAGER
                 )],
             })
             .unwrap();
@@ -255,6 +256,7 @@ impl XState {
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
+        r.update_cursor_settings();
         r
     }
 
@@ -954,6 +956,13 @@ impl XState {
         server_state: &mut super::RealServerState,
     ) {
         if self.handle_selection_property_change(&event) {
+            return;
+        }
+        // The root window is not a client window: only its resource database is of interest
+        if event.window() == self.root {
+            if event.atom() == self.atoms.resource_manager {
+                self.update_cursor_settings();
+            }
             return;
         }
         if event.atom() == self.atoms.net_wm_window_opacity {

@@ -3,7 +3,8 @@ use log::warn;
 use xcb::x;
 
 impl XState {
-    pub(super) fn update_xft_dpi_resource(&self, dpi: i32) {
+    /// The resource database on the root window, or `None` if it cannot be understood.
+    pub(super) fn resource_manager(&self) -> Option<Vec<u8>> {
         // Other clients may replace the resource database so don't cache its contents
         let reply = self
             .connection
@@ -17,13 +18,19 @@ impl XState {
             }))
             .unwrap();
 
-        let resources = match reply.r#type() {
-            x::ATOM_NONE => &[],
-            x::ATOM_STRING => reply.value::<u8>(),
+        match reply.r#type() {
+            x::ATOM_NONE => Some(Vec::new()),
+            x::ATOM_STRING => Some(reply.value::<u8>().to_vec()),
             other => {
                 warn!("RESOURCE_MANAGER has unexpected type {other:?}");
-                return;
+                None
             }
+        }
+    }
+
+    pub(super) fn update_xft_dpi_resource(&self, dpi: i32) {
+        let Some(resources) = self.resource_manager() else {
+            return;
         };
 
         let xft_dpi = format!("Xft.dpi:\t{dpi}");

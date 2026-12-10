@@ -397,6 +397,7 @@ struct Settings {
 }
 struct Setting {
     value: i32,
+    string: Option<String>,
     last_change: u32,
 }
 
@@ -698,7 +699,7 @@ impl Connection {
             property: self.atoms.xsettings_setting,
             r#type: self.atoms.xsettings_setting,
             long_offset: 0,
-            long_length: 60,
+            long_length: 1024,
         });
         assert_eq!(reply.r#type(), self.atoms.xsettings_setting);
 
@@ -712,7 +713,9 @@ impl Connection {
         let mut current_idx = 12;
         let mut settings = HashMap::new();
         for _ in 0..num_settings {
-            assert_eq!(&data[current_idx..current_idx + 2], &[0, 0]);
+            let setting_type = data[current_idx];
+            assert!(setting_type <= 1, "unknown setting type {setting_type}");
+            assert_eq!(data[current_idx + 1], 0);
             let name_len =
                 u16::from_le_bytes(data[current_idx + 2..current_idx + 4].try_into().unwrap());
 
@@ -722,11 +725,25 @@ impl Connection {
             let data_start = padding_start + num_padding_bytes;
             let last_change =
                 u32::from_le_bytes(data[data_start..data_start + 4].try_into().unwrap());
+            // Integer value, or the length of a string value
             let value =
                 i32::from_le_bytes(data[data_start + 4..data_start + 8].try_into().unwrap());
-
-            settings.insert(name, Setting { value, last_change });
             current_idx = data_start + 8;
+            let string = (setting_type == 1).then(|| {
+                let end = current_idx + value as usize;
+                let string = String::from_utf8(data[current_idx..end].to_vec()).unwrap();
+                current_idx += (value as usize).next_multiple_of(4);
+                string
+            });
+
+            settings.insert(
+                name,
+                Setting {
+                    value,
+                    string,
+                    last_change,
+                },
+            );
         }
 
         Settings {
@@ -2440,6 +2457,98 @@ fn resource_manager_scale() {
         connection.get_resource_manager(),
         b"Xcursor.theme:\tAdwaita\nXft.dpi:\t240\n"
     );
+}
+
+#[test]
+fn xsettings_cursor() {
+    let mut f = Fixture::new_preset(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let mut connection = Connection::new(&f.display);
+    f.testwl.enable_xdg_output_manager();
+    let output = f.create_output(0, 0);
+
+    let set_cursor = |connection: &Connection, theme: &str, size: u32| {
+        // The scale update leaves its own Xft.dpi line in the database, which is irrelevant here
+        connection.set_property(
+            connection.root,
+            x::ATOM_STRING,
+            connection.atoms.resource_manager,
+            format!("Xcursor.theme:\t{theme}\nXcursor.size:\t{size}\n").as_bytes(),
+        );
+    };
+    // Resource changes produce no Wayland traffic, so poll the XSETTINGS property itself
+    #[track_caller]
+    fn await_cursor(connection: &Connection, theme: &str, size: i32) -> Settings {
+        let start = Instant::now();
+        loop {
+            let settings = connection.get_xsettings();
+            let current = (
+                settings
+                    .data
+                    .get("Gtk/CursorThemeName")
+                    .and_then(|s| s.string.clone()),
+                settings.data.get("Gtk/CursorThemeSize").map(|s| s.value),
+            );
+            if current == (Some(theme.to_string()), Some(size)) {
+                return settings;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "expected cursor {theme} {size}, got {current:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    set_cursor(&connection, "Breeze_Light", 32);
+    let unscaled = await_cursor(&connection, "Breeze_Light", 32);
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    let fractional = data.fractional.as_ref().unwrap();
+    fractional.preferred_scale(150); // 1.25 scale
+    f.testwl.move_surface_to_output(surface, &output);
+    f.wait_and_dispatch();
+
+    let scaled = await_cursor(&connection, "Breeze_Light", 40);
+    assert!(scaled.serial > unscaled.serial);
+    assert!(
+        scaled.data["Gtk/CursorThemeSize"].last_change
+            > unscaled.data["Gtk/CursorThemeSize"].last_change
+    );
+    assert_eq!(
+        scaled.data["Gtk/CursorThemeName"].last_change,
+        unscaled.data["Gtk/CursorThemeName"].last_change
+    );
+
+    // Live change of the cursor settings
+    set_cursor(&connection, "Breeze_Light", 48);
+    let resized = await_cursor(&connection, "Breeze_Light", 60);
+    assert!(resized.serial > scaled.serial);
+    assert_eq!(
+        resized.data["Gtk/CursorThemeSize"].last_change,
+        resized.serial
+    );
+
+    set_cursor(&connection, "breeze_cursors", 48);
+    let renamed = await_cursor(&connection, "breeze_cursors", 60);
+    assert_eq!(
+        renamed.data["Gtk/CursorThemeName"].last_change,
+        renamed.serial
+    );
+    assert_eq!(
+        renamed.data["Gtk/CursorThemeSize"].last_change,
+        resized.data["Gtk/CursorThemeSize"].last_change
+    );
+
+    // Scale change recomputes the size from the unscaled resource
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    let fractional = data.fractional.as_ref().unwrap();
+    fractional.preferred_scale(120);
+    f.wait_and_dispatch();
+    await_cursor(&connection, "breeze_cursors", 48);
 }
 
 #[test]
