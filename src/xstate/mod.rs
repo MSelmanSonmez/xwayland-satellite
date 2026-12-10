@@ -7,6 +7,7 @@ mod tests;
 mod xresources;
 
 use crate::XConnection;
+use crate::cursor_theme::CursorThemes;
 use bitflags::bitflags;
 use log::{debug, trace, warn};
 use std::collections::HashMap;
@@ -132,6 +133,7 @@ pub struct XState {
     selection_state: SelectionState,
     settings: Settings,
     max_req_bytes: usize,
+    cursor_themes: CursorThemes,
 }
 
 impl XState {
@@ -253,6 +255,7 @@ impl XState {
             selection_state,
             settings,
             max_req_bytes,
+            cursor_themes: CursorThemes::from_environment(),
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
@@ -274,7 +277,9 @@ impl XState {
     ) -> super::RealServerState {
         let mut c = RealConnection::new(self.connection.clone(), self.atoms.clone());
         c.update_outputs(self.root);
-        server_state.upgrade_connection(c)
+        let mut server_state = server_state.upgrade_connection(c);
+        server_state.set_cursor_themes(self.cursor_themes.clone());
+        server_state
     }
 
     fn set_root_property<P: x::PropEl>(&self, property: x::Atom, r#type: x::Atom, data: &[P]) {

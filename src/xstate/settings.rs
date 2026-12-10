@@ -44,6 +44,9 @@ impl XState {
             std::env::var("XCURSOR_THEME").ok().as_deref(),
             std::env::var("XCURSOR_SIZE").ok().as_deref(),
         );
+        // libXcursor's theme when none is configured.
+        self.cursor_themes
+            .load(source.theme.as_deref().unwrap_or("default"));
         if self.settings.set_cursor_source(source) {
             self.publish_xsettings();
         }

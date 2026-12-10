@@ -11,6 +11,7 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1;
 use wayland_protocols::xdg::{
     decoration::zv1::server::zxdg_toplevel_decoration_v1, shell::server::xdg_toplevel,
 };
@@ -2672,6 +2673,238 @@ fn rotated_output() {
 }
 
 const BTN_LEFT: u32 = 0x110;
+
+/// Pixels, size and hotspot of an image of an installed theme cursor (the last one in the
+/// file, usually the largest).
+struct CursorImage {
+    width: u16,
+    height: u16,
+    hotspot: (i16, i16),
+    pixels: Vec<u8>,
+}
+
+impl CursorImage {
+    fn solid(side: u16, argb: u32) -> Self {
+        Self {
+            width: side,
+            height: side,
+            hotspot: (1, 1),
+            pixels: argb
+                .to_le_bytes()
+                .repeat(usize::from(side) * usize::from(side)),
+        }
+    }
+
+    fn from_theme(theme: &str, name: &str) -> Self {
+        let path = format!("/usr/share/icons/{theme}/cursors/{name}");
+        let data = std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        assert_eq!(&data[..4], b"Xcur");
+        let chunk = (0..word(12) as usize)
+            .map(|toc| 16 + toc * 12)
+            .rfind(|&toc| word(toc) == 0xfffd_0002)
+            .map(|toc| word(toc + 8) as usize)
+            .expect("no image");
+        let (width, height) = (word(chunk + 16), word(chunk + 20));
+        Self {
+            width: width as u16,
+            height: height as u16,
+            hotspot: (word(chunk + 24) as i16, word(chunk + 28) as i16),
+            pixels: data[chunk + 36..][..(width * height * 4) as usize].to_vec(),
+        }
+    }
+}
+
+/// An X client's ARGB cursor, set on `window` the way libXcursor does it (RENDER).
+struct CursorClient {
+    connection: xcb::Connection,
+    window: x::Window,
+}
+
+impl CursorClient {
+    fn new(display: &str, window: x::Window) -> Self {
+        let (connection, _) =
+            xcb::Connection::connect_with_extensions(Some(display), &[xcb::Extension::Render], &[])
+                .unwrap();
+        connection
+            .wait_for_reply(connection.send_request(&xcb::render::QueryVersion {
+                client_major_version: 0,
+                client_minor_version: 11,
+            }))
+            .unwrap();
+        Self { connection, window }
+    }
+
+    fn set(&self, image: &CursorImage) {
+        use xcb::render;
+        let c = &self.connection;
+        let root = c.get_setup().roots().next().unwrap().root();
+        let formats = c
+            .wait_for_reply(c.send_request(&render::QueryPictFormats {}))
+            .unwrap();
+        let argb32 = formats
+            .formats()
+            .iter()
+            .find(|f| {
+                f.depth() == 32
+                    && f.r#type() == render::PictType::Direct
+                    && f.direct().alpha_shift == 24
+                    && f.direct().red_shift == 16
+            })
+            .expect("no ARGB32 picture format")
+            .id();
+
+        let pixmap: x::Pixmap = c.generate_id();
+        c.send_and_check_request(&x::CreatePixmap {
+            depth: 32,
+            pid: pixmap,
+            drawable: x::Drawable::Window(root),
+            width: image.width,
+            height: image.height,
+        })
+        .unwrap();
+        let gc: x::Gcontext = c.generate_id();
+        c.send_and_check_request(&x::CreateGc {
+            cid: gc,
+            drawable: x::Drawable::Pixmap(pixmap),
+            value_list: &[],
+        })
+        .unwrap();
+        c.send_and_check_request(&x::PutImage {
+            format: x::ImageFormat::ZPixmap,
+            drawable: x::Drawable::Pixmap(pixmap),
+            gc,
+            width: image.width,
+            height: image.height,
+            dst_x: 0,
+            dst_y: 0,
+            left_pad: 0,
+            depth: 32,
+            data: &image.pixels,
+        })
+        .unwrap();
+        let picture: render::Picture = c.generate_id();
+        c.send_and_check_request(&render::CreatePicture {
+            pid: picture,
+            drawable: x::Drawable::Pixmap(pixmap),
+            format: argb32,
+            value_list: &[],
+        })
+        .unwrap();
+        let cursor: x::Cursor = c.generate_id();
+        c.send_and_check_request(&render::CreateCursor {
+            cid: cursor,
+            source: picture,
+            x: image.hotspot.0 as u16,
+            y: image.hotspot.1 as u16,
+        })
+        .unwrap();
+        c.send_and_check_request(&x::ChangeWindowAttributes {
+            window: self.window,
+            value_list: &[x::Cw::Cursor(cursor)],
+        })
+        .unwrap();
+    }
+}
+
+impl Fixture {
+    /// Sets `image` and returns the last cursor request the compositor got for it.
+    fn show_cursor(&mut self, client: &CursorClient, image: &CursorImage) -> testwl::CursorRequest {
+        let mut seen = self.testwl.cursor_requests().len();
+        let before = seen;
+        client.set(image);
+        // Xwayland may hide the cursor on the way, so wait until the requests settle.
+        let start = Instant::now();
+        let mut changed = Instant::now();
+        while seen == before || changed.elapsed() < Duration::from_millis(100) {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "the compositor got no cursor request"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            self.testwl.dispatch();
+            if self.testwl.cursor_requests().len() != seen {
+                seen = self.testwl.cursor_requests().len();
+                changed = Instant::now();
+            }
+        }
+        *self.testwl.cursor_requests().last().unwrap()
+    }
+
+    /// Like [`Self::show_cursor`], but retried while the theme is still being read.
+    #[track_caller]
+    fn await_shape(
+        &mut self,
+        client: &CursorClient,
+        image: &CursorImage,
+        shape: wp_cursor_shape_device_v1::Shape,
+    ) {
+        let other = CursorImage::solid(8, 0xff00_ff00);
+        let start = Instant::now();
+        loop {
+            let request = self.show_cursor(client, image);
+            if matches!(request, testwl::CursorRequest::Shape(24, s) if s == shape) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "expected shape {shape:?}, the compositor got {request:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            self.show_cursor(client, &other);
+        }
+    }
+}
+
+#[test]
+fn theme_cursor_is_named_to_the_compositor() {
+    use testwl::CursorRequest;
+    use wp_cursor_shape_device_v1::Shape;
+
+    let mut f = Fixture::new_preset(|testwl| testwl.enable_cursor_shape_manager());
+    let mut connection = Connection::new(&f.display);
+    let set_theme = |connection: &Connection, theme: &str| {
+        connection.set_property(
+            connection.root,
+            x::ATOM_STRING,
+            connection.atoms.resource_manager,
+            format!("Xcursor.theme:\t{theme}\n").as_bytes(),
+        );
+    };
+    set_theme(&connection, "Breeze_Light");
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    f.testwl.move_pointer_to(surface, 10., 10.);
+    f.wait_and_dispatch();
+    let client = CursorClient::new(&f.display, window);
+
+    let text = CursorImage::from_theme("Breeze_Light", "text");
+    f.await_shape(&client, &text, Shape::Text);
+
+    // An image of the application's own stays a cursor surface.
+    let own = f.show_cursor(&client, &CursorImage::solid(24, 0xffff_0000));
+    assert!(
+        matches!(own, CursorRequest::Surface(Some(_), 1, 1)),
+        "{own:?}"
+    );
+    // A fully transparent one hides the pointer (Xwayland sends no surface for it).
+    let hidden = f.show_cursor(&client, &CursorImage::solid(16, 0));
+    assert!(matches!(hidden, CursorRequest::Surface(..)), "{hidden:?}");
+
+    // A theme which was never configured is not recognized, until it is.
+    let dark = CursorImage::from_theme("breeze_cursors", "pointer");
+    let before = f.show_cursor(&client, &dark);
+    assert!(
+        matches!(before, CursorRequest::Surface(Some(_), ..)),
+        "{before:?}"
+    );
+    set_theme(&connection, "breeze_cursors");
+    f.show_cursor(&client, &CursorImage::solid(24, 0xffff_0000));
+    f.await_shape(&client, &dark, Shape::Pointer);
+    // The previous theme is still known to the applications that loaded it.
+    f.await_shape(&client, &text, Shape::Text);
+}
 
 #[test]
 fn client_init_move() {

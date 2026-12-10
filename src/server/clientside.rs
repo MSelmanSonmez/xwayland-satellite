@@ -207,6 +207,8 @@ delegate_noop!(MyWorld: ZwpKeyboardShortcutsInhibitManagerV1);
 // `active` / `inactive` change nothing on the X11 side.
 delegate_noop!(MyWorld: ignore ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(MyWorld: SumiaX11ProcessManagerV1);
+delegate_noop!(MyWorld: wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(MyWorld: wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
 impl Dispatch<WlRegistry, GlobalListContents> for MyWorld {
     fn event(

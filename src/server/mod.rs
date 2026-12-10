@@ -9,6 +9,7 @@ pub(crate) mod selection;
 mod tests;
 
 use self::event::*;
+use crate::cursor_theme::CursorThemes;
 use crate::xstate::{
     Decorations, MoveResizeDirection, WindowDims, WindowRole, WmHints, WmName, WmNormalHints,
 };
@@ -27,6 +28,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use sumia_x11::client::sumia_x11_process_manager_v1::SumiaX11ProcessManagerV1;
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
     zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
@@ -535,6 +537,9 @@ pub struct InnerServerState<S: X11Selection> {
     inhibitors: HashMap<(Entity, Entity), (ZwpKeyboardShortcutsInhibitorV1, u32)>,
     /// SumiaWM's private protocol naming the process behind a window.
     process_manager: Option<SumiaX11ProcessManagerV1>,
+    /// Lets theme cursors be named to the compositor instead of shown as images.
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
+    cursor_themes: CursorThemes,
     global_output_offset: GlobalOutputOffset,
     global_offset_updated: bool,
     updated_outputs: Vec<Entity>,
@@ -617,6 +622,9 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
         let process_manager = global_list
             .bind::<SumiaX11ProcessManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
+        let cursor_shape_manager = global_list
+            .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
 
         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
 
@@ -653,6 +661,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             shortcuts_inhibit,
             inhibitors: HashMap::new(),
             process_manager,
+            cursor_shape_manager,
+            cursor_themes: CursorThemes::default(),
             global_output_offset: GlobalOutputOffset {
                 x: GlobalOutputOffsetDimension {
                     owner: None,
@@ -691,6 +701,10 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
 }
 
 impl<C: XConnection> ServerState<C> {
+    pub(crate) fn set_cursor_themes(&mut self, themes: CursorThemes) {
+        self.inner.cursor_themes = themes;
+    }
+
     pub fn run(&mut self) {
         if let Some(r) = self.queue.prepare_read() {
             let fd = r.connection_fd();

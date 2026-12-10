@@ -1,3 +1,4 @@
+mod cursor_theme;
 mod server;
 pub mod xstate;
 

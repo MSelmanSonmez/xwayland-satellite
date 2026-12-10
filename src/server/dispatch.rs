@@ -2,6 +2,7 @@ use super::*;
 use hecs::{CommandBuffer, DynamicBundle};
 use log::{debug, error, trace, warn};
 use macros::simple_event_shunt;
+use std::fs::File;
 use std::sync::{Arc, OnceLock};
 use wayland_client::globals::Global;
 use wayland_protocols::{
@@ -58,7 +59,7 @@ use wayland_server::{
         wl_pointer::WlPointer,
         wl_region::{self, WlRegion},
         wl_seat::WlSeat,
-        wl_shm::WlShm,
+        wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
         wl_surface::WlSurface,
         wl_touch::WlTouch,
@@ -104,15 +105,16 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 if buffer.is_none() {
                     trace!("xwayland attached null buffer to {client:?}");
                 }
-                let size = buffer.as_ref().and_then(|b| {
+                let sized = buffer.as_ref().and_then(|b| {
                     let entity: Entity = b.data().copied()?;
-                    state
+                    let size = state
                         .world
                         .get::<&super::cursor::BufferSize>(entity)
                         .ok()
-                        .map(|size| *size)
+                        .map(|size| *size)?;
+                    Some((entity, size))
                 });
-                cmd.insert_one(*entity, super::cursor::AttachedBuffer(size));
+                cmd.insert_one(*entity, super::cursor::AttachedBuffer(sized));
                 attached = true;
                 let buffer = buffer.as_ref().map(|b| {
                     let entity: Entity = b.data().copied().unwrap();
@@ -142,12 +144,20 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
             Request::<WlSurface>::Frame { callback } => {
                 let cb = data_init.init(callback, ());
                 if configured {
-                    client.frame(&state.qh, cb);
+                    if let Some(cb) = super::cursor::hold_frame(&state.world, *entity, cb) {
+                        client.frame(&state.qh, cb);
+                    }
                 } else {
                     cmd.insert(*entity, (cb,));
                 }
             }
             Request::<WlSurface>::Commit => {
+                super::cursor::commit_cursor(
+                    &state.world,
+                    &state.qh,
+                    &state.cursor_themes,
+                    *entity,
+                );
                 if configured {
                     client.commit();
                 }
@@ -290,16 +300,23 @@ impl<S: X11Selection> Dispatch<WlBuffer, Entity> for InnerServerState<S> {
     }
 }
 
-impl<S: X11Selection> Dispatch<WlShmPool, client::wl_shm_pool::WlShmPool> for InnerServerState<S> {
+/// The host pool of a wl_shm pool and, when cursor images may be looked at, its file.
+pub(super) struct ShmPool {
+    client: client::wl_shm_pool::WlShmPool,
+    file: Option<Arc<File>>,
+}
+
+impl<S: X11Selection> Dispatch<WlShmPool, ShmPool> for InnerServerState<S> {
     fn request(
         state: &mut Self,
         _: &wayland_server::Client,
         _: &WlShmPool,
         request: <WlShmPool as Resource>::Request,
-        c_pool: &client::wl_shm_pool::WlShmPool,
+        pool: &ShmPool,
         _: &DisplayHandle,
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
+        let c_pool = &pool.client;
         match request {
             Request::<WlShmPool>::CreateBuffer {
                 id,
@@ -321,7 +338,14 @@ impl<S: X11Selection> Dispatch<WlShmPool, client::wl_shm_pool::WlShmPool> for In
                 );
                 let server = data_init.init(id, entity);
                 let size = super::cursor::BufferSize { width, height };
+                let pixels = pool.file.as_ref().and_then(|file| {
+                    let argb8888 = matches!(format, WEnum::Value(wl_shm::Format::Argb8888));
+                    super::cursor::cursor_pixels(&state.world, file, size, offset, stride, argb8888)
+                });
                 state.world.spawn_at(entity, (client, server, size));
+                if let Some(pixels) = pixels {
+                    state.world.insert_one(entity, pixels).unwrap();
+                }
             }
             Request::<WlShmPool>::Resize { size } => {
                 c_pool.resize(size);
@@ -349,8 +373,17 @@ impl<S: X11Selection> Dispatch<WlShm, ClientGlobalWrapper<client::wl_shm::WlShm>
     ) {
         match request {
             Request::<WlShm>::CreatePool { id, fd, size } => {
-                let c_pool = client.create_pool(fd.as_fd(), size, &state.qh, ());
-                data_init.init(id, c_pool);
+                // The pool's file is shared with its buffers, to read cursor images.
+                let file = Arc::new(File::from(fd));
+                let c_pool = client.create_pool(file.as_fd(), size, &state.qh, ());
+                let file = state.cursor_shape_manager.is_some().then_some(file);
+                data_init.init(
+                    id,
+                    ShmPool {
+                        client: c_pool,
+                        file,
+                    },
+                );
             }
             other => {
                 warn!("unhandled shm pool  request: {other:?}");
@@ -387,23 +420,23 @@ impl<S: X11Selection> Dispatch<WlPointer, Entity> for InnerServerState<S> {
                     super::cursor::set_cursor_surface(&mut state.world, e, scale);
                 }
 
-                let c_pointer = state
-                    .world
-                    .get::<&client::wl_pointer::WlPointer>(*entity)
-                    .unwrap();
-
-                let c_surface = surface.and_then(|s| {
-                    let e = s.data().copied()?;
-                    Some(
-                        state
-                            .world
-                            .get::<&client::wl_surface::WlSurface>(e)
-                            .unwrap(),
-                    )
-                });
-                c_pointer.set_cursor(serial, c_surface.as_deref(), hotspot_x, hotspot_y);
+                super::cursor::request_cursor(
+                    &state.world,
+                    &state.qh,
+                    &state.cursor_themes,
+                    *entity,
+                    serial,
+                    surface.and_then(|s| s.data().copied()),
+                    (hotspot_x, hotspot_y),
+                );
             }
             Request::<WlPointer>::Release => {
+                if let Ok(shape) = state
+                    .world
+                    .remove_one::<super::cursor::PointerShape>(*entity)
+                {
+                    shape.destroy();
+                }
                 let (client, _) = state
                     .world
                     .remove::<(client::wl_pointer::WlPointer, WlPointer)>(*entity)
@@ -481,6 +514,10 @@ impl<S: X11Selection> Dispatch<WlSeat, Entity> for InnerServerState<S> {
                         .get_pointer(&state.qh, *entity)
                 };
                 let server = data_init.init(id, *entity);
+                if let Some(manager) = &state.cursor_shape_manager {
+                    let shape = super::cursor::PointerShape::new(manager, &client, &state.qh);
+                    state.world.insert_one(*entity, shape).unwrap();
+                }
                 state.world.insert(*entity, (client, server)).unwrap();
             }
             Request::<WlSeat>::GetKeyboard { id } => {

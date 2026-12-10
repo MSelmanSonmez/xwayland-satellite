@@ -1,19 +1,21 @@
 use super::{InnerServerState, NoConnection, ServerState, WindowDims, selection::Clipboard};
+use crate::cursor_theme::{CursorThemes, tests::ThemeDir};
 use crate::server::selection::{Primary, SelectionType};
 use crate::xstate::{SetState, WinSize, WmName};
 use crate::{XConnection, timespec_from_millis};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
-use testwl::{SendDataForMimeFn, SurfaceRole};
+use testwl::{CursorRequest, SendDataForMimeFn, SurfaceRole};
 use wayland_client::{
     Connection, Proxy, WEnum,
     backend::{Backend, ObjectData, ObjectId, WaylandError, protocol::Message},
     protocol::{
         wl_buffer::WlBuffer,
+        wl_callback::WlCallback,
         wl_compositor::WlCompositor,
         wl_display::WlDisplay,
         wl_keyboard::WlKeyboard,
@@ -27,6 +29,7 @@ use wayland_client::{
         wl_touch::{self, WlTouch},
     },
 };
+use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape;
 use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use wayland_protocols::{
@@ -3689,6 +3692,244 @@ fn cursor_test_set_cursor(
     cursor.send_request(Req::<WlSurface>::Commit {}).unwrap();
     f.run();
     f.run();
+}
+
+const CURSOR_ARROW: u32 = 0xff00_0001;
+const CURSOR_TEXT: u32 = 0xff00_0002;
+const CURSOR_TEXT_FRAME: u32 = 0xff00_0003;
+const CURSOR_OWN: u32 = 0xffff_0000;
+const CURSOR_LATER: u32 = 0xff00_0004;
+
+/// A pointer over a window shown at 1.25, with theme "t" loaded and (optionally) a
+/// compositor offering cursor shapes.
+struct ShapeTest {
+    f: TestFixture<FakeXConnection>,
+    comp: Compositor,
+    pointer: TestObject<WlPointer>,
+    cursor: TestObject<WlSurface>,
+    cursor_id: testwl::SurfaceId,
+    toplevel: testwl::SurfaceId,
+    themes: CursorThemes,
+    dir: ThemeDir,
+}
+
+impl ShapeTest {
+    fn new(name: &str, shapes: bool) -> Self {
+        let dir = ThemeDir::new(name);
+        dir.cursor("t", "left_ptr", &[(40, CURSOR_ARROW)]);
+        dir.cursor("t", "xterm", &[(40, CURSOR_TEXT), (40, CURSOR_TEXT_FRAME)]);
+        dir.cursor("t", "wait", &[(40, 0)]);
+        dir.cursor("later", "hand2", &[(40, CURSOR_LATER)]);
+        let themes = CursorThemes::new(vec![dir.0.clone()]);
+        themes.load("t");
+        themes.wait();
+
+        let mut f = TestFixture::new_pre_connect(|testwl| {
+            testwl.enable_fractional_scale();
+            if shapes {
+                testwl.enable_cursor_shape_manager();
+            }
+        });
+        f.satellite.set_cursor_themes(themes.clone());
+        let comp = f.compositor();
+        let pointer =
+            TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+        let (_, output) = f.new_output(0, 0);
+        let toplevel = cursor_test_toplevel(&mut f, &comp, &output, Window::new(1), Some(150));
+        cursor_test_enter(&mut f, toplevel, 7);
+        let cursor = TestObject::<WlSurface>::from_request(
+            &comp.compositor.obj,
+            Req::<WlCompositor>::CreateSurface {},
+        );
+        f.run();
+        let cursor_id = f.check_new_surface();
+        Self {
+            f,
+            comp,
+            pointer,
+            cursor,
+            cursor_id,
+            toplevel,
+            themes,
+            dir,
+        }
+    }
+
+    /// `xwl_seat_set_cursor` for a 40x40 image of one color: `set_cursor`, attach, frame,
+    /// commit. Returns whether the frame callback was answered.
+    fn show(&mut self, argb: u32) -> bool {
+        let path = self.dir.0.join("shm");
+        std::fs::write(&path, argb.to_le_bytes().repeat(40 * 40)).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let pool = TestObject::<WlShmPool>::from_request(
+            &self.comp.shm.obj,
+            Req::<WlShm>::CreatePool {
+                fd: file.as_fd(),
+                size: 40 * 40 * 4,
+            },
+        );
+        let buffer = TestObject::<WlBuffer>::from_request(
+            &pool.obj,
+            Req::<WlShmPool>::CreateBuffer {
+                offset: 0,
+                width: 40,
+                height: 40,
+                stride: 40 * 4,
+                format: WEnum::Value(Format::Argb8888),
+            },
+        );
+        pool.send_request(Req::<WlShmPool>::Destroy {}).unwrap();
+        self.pointer
+            .send_request(Req::<WlPointer>::SetCursor {
+                serial: 7,
+                surface: Some(self.cursor.obj.clone()),
+                hotspot_x: 5,
+                hotspot_y: 10,
+            })
+            .unwrap();
+        self.cursor
+            .send_request(Req::<WlSurface>::Attach {
+                buffer: Some(buffer.obj.clone()),
+                x: 0,
+                y: 0,
+            })
+            .unwrap();
+        let frame =
+            TestObject::<WlCallback>::from_request(&self.cursor.obj, Req::<WlSurface>::Frame {});
+        self.cursor
+            .send_request(Req::<WlSurface>::Commit {})
+            .unwrap();
+        // A forwarded frame callback takes a round trip to the compositor.
+        self.f.run();
+        self.f.run();
+        self.f.run();
+        !frame.data.events.lock().unwrap().is_empty()
+    }
+
+    fn requests(&self) -> Vec<CursorRequest> {
+        self.f.testwl.cursor_requests().to_vec()
+    }
+
+    fn last(&self) -> CursorRequest {
+        *self.requests().last().expect("no cursor request")
+    }
+
+    /// What an image shown as a surface asks for at 1.25.
+    fn surface(&self) -> CursorRequest {
+        CursorRequest::Surface(Some(self.cursor_id), 4, 8)
+    }
+}
+
+#[test]
+fn theme_cursor_is_named_instead_of_shown() {
+    let mut t = ShapeTest::new("named", true);
+
+    assert!(t.show(CURSOR_ARROW), "frame callback not answered");
+    assert_eq!(t.requests(), [CursorRequest::Shape(7, Shape::Default)]);
+    assert_eq!(
+        t.f.testwl.frame_requests(),
+        0,
+        "the compositor never shows this surface, so it can not answer"
+    );
+    let data = t.f.testwl.get_surface_data(t.cursor_id).unwrap();
+    assert_eq!(data.role, None);
+
+    // Xwayland goes on to the next cursor because the callback was answered.
+    assert!(t.show(CURSOR_TEXT));
+    assert_eq!(t.last(), CursorRequest::Shape(7, Shape::Text));
+
+    // The next animation frame of the same shape is not named again.
+    assert!(t.show(CURSOR_TEXT_FRAME));
+    assert!(t.show(CURSOR_TEXT));
+    assert_eq!(t.requests().len(), 2);
+
+    // After a new enter the compositor shows its own cursor, so it is named again.
+    cursor_test_enter(&mut t.f, t.toplevel, 9);
+    t.pointer
+        .send_request(Req::<WlPointer>::SetCursor {
+            serial: 9,
+            surface: Some(t.cursor.obj.clone()),
+            hotspot_x: 5,
+            hotspot_y: 10,
+        })
+        .unwrap();
+    t.cursor.send_request(Req::<WlSurface>::Commit {}).unwrap();
+    t.f.run();
+    t.f.run();
+    assert_eq!(t.last(), CursorRequest::Shape(9, Shape::Text));
+}
+
+#[test]
+fn unknown_and_transparent_cursors_are_shown_as_surfaces() {
+    let mut t = ShapeTest::new("unknown", true);
+
+    assert!(t.show(CURSOR_OWN));
+    assert_eq!(t.requests(), [t.surface()]);
+    let data = t.f.testwl.get_surface_data(t.cursor_id).unwrap();
+    assert_eq!(data.role, Some(testwl::SurfaceRole::Cursor));
+    let viewport = data.viewport.as_ref().unwrap();
+    assert_eq!((viewport.width, viewport.height), (32, 32));
+    assert_eq!(t.f.testwl.frame_requests(), 1);
+
+    assert!(t.show(CURSOR_ARROW));
+    assert_eq!(t.last(), CursorRequest::Shape(7, Shape::Default));
+    assert!(t.show(CURSOR_OWN));
+    assert_eq!(t.last(), t.surface());
+    // The surface replaced the shape, which therefore has to be named again.
+    assert!(t.show(CURSOR_ARROW));
+    assert_eq!(t.last(), CursorRequest::Shape(7, Shape::Default));
+
+    // The theme's "wait" is transparent: never a visible shape.
+    assert!(t.show(0));
+    assert_eq!(t.last(), t.surface());
+}
+
+#[test]
+fn hiding_the_cursor_is_immediate() {
+    let mut t = ShapeTest::new("hidden", true);
+    t.show(CURSOR_ARROW);
+
+    t.pointer
+        .send_request(Req::<WlPointer>::SetCursor {
+            serial: 7,
+            surface: None,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        })
+        .unwrap();
+    t.f.run();
+    assert_eq!(t.last(), CursorRequest::Surface(None, 0, 0));
+
+    t.show(CURSOR_ARROW);
+    assert_eq!(t.last(), CursorRequest::Shape(7, Shape::Default));
+
+    t.pointer
+        .send_request(Req::<WlPointer>::Release {})
+        .unwrap();
+    t.f.run();
+}
+
+#[test]
+fn a_new_theme_adds_its_cursors() {
+    let mut t = ShapeTest::new("changed", true);
+    t.show(CURSOR_LATER);
+    assert_eq!(t.last(), t.surface());
+
+    t.themes.load("later");
+    t.themes.wait();
+    t.show(CURSOR_LATER);
+    assert_eq!(t.last(), CursorRequest::Shape(7, Shape::Pointer));
+    t.show(CURSOR_TEXT);
+    assert_eq!(t.last(), CursorRequest::Shape(7, Shape::Text));
+}
+
+#[test]
+fn without_cursor_shapes_theme_cursors_are_shown_as_surfaces() {
+    let mut t = ShapeTest::new("unsupported", false);
+
+    assert!(t.show(CURSOR_ARROW));
+    assert_eq!(t.requests(), [t.surface()]);
+    assert_eq!(t.f.testwl.frame_requests(), 1);
 }
 
 /// Cursor viewport destination and `set_cursor` hotspot the compositor got for an X cursor
